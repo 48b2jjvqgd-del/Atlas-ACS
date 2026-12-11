@@ -17,10 +17,13 @@ interface TenantRow {
   is_synthetic: boolean;
   created_at: Date;
   updated_at: Date;
+  offboard_at: Date | null;
+  status_before_offboarding: 'onboarding' | 'active' | 'suspended' | null;
 }
 
 const columns =
-  'id, slug, display_name, internal_reference, status, is_synthetic, created_at, updated_at';
+  'id, slug, display_name, internal_reference, status, is_synthetic, created_at, updated_at, ' +
+  'offboard_at, status_before_offboarding';
 
 export const toTenant = (row: TenantRow): TenantSummary => ({
   id: row.id,
@@ -31,6 +34,13 @@ export const toTenant = (row: TenantRow): TenantSummary => ({
   isSynthetic: row.is_synthetic,
   createdAt: row.created_at.toISOString(),
   updatedAt: row.updated_at.toISOString(),
+  pendingOffboarding:
+    row.status === 'offboarding' && row.offboard_at && row.status_before_offboarding
+      ? {
+          effectiveAt: row.offboard_at.toISOString(),
+          restoresTo: row.status_before_offboarding,
+        }
+      : null,
 });
 
 export async function listTenants(
@@ -152,4 +162,57 @@ export async function insertConfiguration(
     createdAt: result.rows[0]!.created_at.toISOString(),
     createdBy,
   };
+}
+
+/** Starts an offboarding grace period (ADR-041): pending until `effectiveAt`, then completed. */
+export async function requestOffboarding(
+  client: Queryable,
+  id: string,
+  effectiveAt: Date,
+): Promise<TenantSummary> {
+  const result = await client.query<TenantRow>(
+    `UPDATE issuer.tenant
+        SET status_before_offboarding = status, status = 'offboarding', offboard_at = $2
+      WHERE id = $1 AND status IN ('onboarding', 'active', 'suspended') RETURNING ${columns}`,
+    [id, effectiveAt],
+  );
+  return toTenant(result.rows[0]!);
+}
+
+/** Cancels a pending offboarding, restoring the status the issuer had before. */
+export async function cancelOffboarding(client: Queryable, id: string): Promise<TenantSummary> {
+  const result = await client.query<TenantRow>(
+    `UPDATE issuer.tenant
+        SET status = status_before_offboarding, offboard_at = NULL, status_before_offboarding = NULL
+      WHERE id = $1 AND status = 'offboarding' RETURNING ${columns}`,
+    [id],
+  );
+  return toTenant(result.rows[0]!);
+}
+
+/**
+ * Completes offboardings whose grace period has ended, at most `limit` per call. Rows another
+ * instance is completing are skipped. Returns each issuer before and after.
+ */
+export async function completeDueOffboardings(
+  client: Queryable,
+  limit: number,
+): Promise<{ before: TenantSummary; after: TenantSummary }[]> {
+  const due = await client.query<TenantRow>(
+    `SELECT ${columns} FROM issuer.tenant
+      WHERE status = 'offboarding' AND offboard_at <= now()
+      ORDER BY offboard_at LIMIT $1 FOR UPDATE SKIP LOCKED`,
+    [limit],
+  );
+  const completed: { before: TenantSummary; after: TenantSummary }[] = [];
+  for (const row of due.rows) {
+    const result = await client.query<TenantRow>(
+      `UPDATE issuer.tenant
+          SET status = 'offboarded', offboard_at = NULL, status_before_offboarding = NULL
+        WHERE id = $1 RETURNING ${columns}`,
+      [row.id],
+    );
+    completed.push({ before: toTenant(row), after: toTenant(result.rows[0]!) });
+  }
+  return completed;
 }

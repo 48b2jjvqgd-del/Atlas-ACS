@@ -62,6 +62,11 @@ const testService = defineService({
     app.get('/v1/things', { config: { access: { kind: 'user' } } }, async (request) => ({
       tenants: request.authz!.tenantIds('issuer.read'),
     }));
+    app.get(
+      '/v1/shared-things',
+      { config: { access: { kind: 'user', callers: ['api-gateway', 'identity-service'] } } },
+      async (request) => ({ tenants: request.authz!.tenantIds('issuer.read') }),
+    );
     app.post(
       '/v1/things',
       { config: { access: { kind: 'user', permission: 'issuer.create' } } },
@@ -108,10 +113,15 @@ async function start(env: Record<string, string> = {}) {
 async function call(
   method: 'GET' | 'POST' | 'PUT',
   url: string,
-  options: { service?: string | null; user?: string | null; env?: Record<string, string> } = {},
+  options: {
+    service?: string | null;
+    user?: string | null;
+    env?: Record<string, string>;
+    headers?: Record<string, string>;
+  } = {},
 ) {
   const service = await start(options.env);
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...options.headers };
   const serviceToken =
     options.service === undefined
       ? await issuer.serviceToken('api-gateway', 'issuer-service')
@@ -305,6 +315,78 @@ describe('user authentication and authorisation', () => {
       expect((await call('POST', '/v1/things', { user: withMfa, env })).status, ATLAS_ENV).toBe(
         200,
       );
+    }
+  });
+});
+
+describe('view as issuer (ADR-040)', () => {
+  const asSupport = { 'x-atlas-view-as': `${TENANT_A};customer-support` };
+  const platformAdmin = () => issuer.userToken('platform-admin', { amr: ['pwd', 'otp'] });
+
+  it('narrows a platform user to the chosen issuer and role', async () => {
+    const user = await platformAdmin();
+    const listed = await call('GET', '/v1/things', { user, headers: asSupport });
+    expect(listed.status).toBe(200);
+    expect(listed.body.tenants).toEqual([TENANT_A]);
+    expect(
+      (await call('GET', `/v1/tenants/${TENANT_A}/thing`, { user, headers: asSupport })).status,
+    ).toBe(200);
+    // Other issuers disappear, exactly as for a real member of the issuer.
+    expect(
+      (await call('GET', `/v1/tenants/${TENANT_B}/thing`, { user, headers: asSupport })).status,
+    ).toBe(404);
+  });
+
+  it('is read-only: every write is refused and recorded', async () => {
+    const user = await platformAdmin();
+    const asAdmin = { 'x-atlas-view-as': `${TENANT_A};issuer-administrator` };
+    const write = await call('PUT', `/v1/tenants/${TENANT_A}/configuration`, {
+      user,
+      headers: asAdmin,
+    });
+    expect(write.status).toBe(403);
+    expect(denied.at(-1)).toMatchObject({ reason: 'view-as-read-only', tenantId: TENANT_A });
+    expect((await call('POST', '/v1/things', { user, headers: asAdmin })).status).toBe(403);
+  });
+
+  it('never grants more than the user holds', async () => {
+    // platform-admin lacks issuer.configuration.manage; viewing as an administrator cannot add it.
+    const user = await platformAdmin();
+    const listed = await call('GET', '/v1/things', {
+      user,
+      headers: { 'x-atlas-view-as': `${TENANT_A};issuer-administrator` },
+    });
+    expect(listed.body.tenants).toEqual([TENANT_A]);
+  });
+
+  it('is honoured only from api-gateway', async () => {
+    const user = await platformAdmin();
+    const fromElsewhere = await call('GET', '/v1/shared-things', {
+      user,
+      service: await issuer.serviceToken('identity-service', 'issuer-service'),
+      headers: asSupport,
+    });
+    expect(fromElsewhere.status).toBe(403);
+    expect(denied.at(-1)?.reason).toBe('view-as-refused');
+    const fromGateway = await call('GET', '/v1/shared-things', { user, headers: asSupport });
+    expect(fromGateway.body.tenants).toEqual([TENANT_A]);
+  });
+
+  it('is refused for issuer users, sign-ins without a second factor and malformed values', async () => {
+    const cases: [string, string][] = [
+      [await issuer.userToken('tenant-a-admin'), `${TENANT_A};customer-support`],
+      [await issuer.userToken('platform-admin', { amr: ['pwd'] }), `${TENANT_A};customer-support`],
+      [await platformAdmin(), `${TENANT_A};platform-super-admin`],
+      [await platformAdmin(), `${TENANT_A};customer-support;extra`],
+      [await platformAdmin(), `not-a-uuid;customer-support`],
+    ];
+    for (const [user, value] of cases) {
+      const response = await call('GET', '/v1/things', {
+        user,
+        headers: { 'x-atlas-view-as': value },
+      });
+      expect(response.status, value).toBe(403);
+      expect(denied.at(-1)?.reason, value).toBe('view-as-refused');
     }
   });
 });

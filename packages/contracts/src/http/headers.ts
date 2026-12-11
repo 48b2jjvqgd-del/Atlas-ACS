@@ -7,12 +7,16 @@
  *   acting on the user's behalf). The callee validates it independently; it is never logged.
  * - x-atlas-caller: service *identification* for diagnostics only. It is not authentication and
  *   must never be used for an authorisation decision — the service token is.
+ * - x-atlas-view-as: `<tenantId>;<role>`, set only by api-gateway while a platform user views as
+ *   an issuer (ADR-040). The callee narrows the user's principal to that role and refuses writes.
+ *   It only ever reduces access, and is honoured only from a verified api-gateway service token.
  */
 export const headers = {
   correlationId: 'x-correlation-id',
   requestId: 'x-request-id',
   caller: 'x-atlas-caller',
   userToken: 'x-atlas-user-token',
+  viewAs: 'x-atlas-view-as',
   authorization: 'authorization',
   apiVersion: 'x-atlas-api-version',
 } as const;
