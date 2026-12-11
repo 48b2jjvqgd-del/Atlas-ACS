@@ -56,7 +56,7 @@ Decision log in lightweight ADR form.
 | 033 | Stage 1A stores synthetic records only, enforced by the database             | Proposed (Stage 1A)                |
 | 034 | Row-level-security context held by the database, set once per transaction    | Proposed (Stage 1A)                |
 | 035 | The database enforces permission scopes and protects system roles            | Proposed (Stage 1A)                |
-| 036 | Privilege ceiling and no self-change for platform administration             | Proposed (Stage 1A)                |
+| 036 | Privilege ceiling, no self-change, last-administrator protection             | Proposed (revised for F-08)        |
 | 037 | Event ordering is best effort; consumers idempotent and order-independent    | Proposed (Stage 1A)                |
 | 038 | Quorum delay queues and at-least-once dead-lettering; versioned topology     | Proposed (Stage 1A)                |
 | 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design)                  |
@@ -516,40 +516,114 @@ identity-service credentials could have placed platform-only permissions in an i
 **Alternative rejected:** a hand-maintained SQL list of permissions — a second catalogue that would
 drift from the contracts.
 
-### ADR-036 Privilege ceiling and no self-change for platform administration — _Proposed_
+### ADR-036 Privilege ceiling, no self-change and last-administrator protection for platform and issuer administration — _Proposed (revised for F-08)_
 
-**Decision.** A caller may grant or remove platform roles, change the status of a platform user, or
-create or change a role only within the permissions they hold platform-wide themselves; nobody may
-change a role they hold; "inviting" one's own email address is treated as changing one's own roles and
-refused. Refusals are audited (`access.denied`, reason `privilege-ceiling` or `self-change`).
+**Revision history.** First proposed with Stage 1A for platform administration only. Revised on
+2026-12-11 for final-review finding F-08. The revision applies the owner's F-08 decisions of that
+date and makes the four revisions this ADR previously listed as required before acceptance (see
+"Revisions made" below). The ADR stays _Proposed_: the owner has approved the decisions it applies,
+but has not accepted the revised ADR, and F-08 is not closed by it.
 
-**Why.** Without it, any holder of `platform.users.manage` (for example a narrow custom role) could
-make a second account Platform Super Admin, and any holder of `platform.roles.manage` could add
-permissions to a role they hold. Platform Super Admins are unaffected. **Not applied to issuer roles:**
-issuer user managers assign any issuer role within their issuer by design (ADR-026); they still cannot
-change their own roles.
+**Decision: platform administration (unchanged).** A caller may grant or remove platform roles,
+change the status of a platform user, or create or change a role only within the permissions they
+hold platform-wide themselves. Nobody may change a role they hold. "Inviting" one's own email address
+counts as changing one's own roles and is refused. The last active Platform Super Admin cannot be
+demoted or disabled. Refusals are audited (`access.denied`, reason `privilege-ceiling` or
+`self-change`).
 
-**Open (final review F-08; pending the owner's decision).** The issuer-role exception above lets a
-narrow issuer user manager create a second `issuer-administrator`. Nothing protects an issuer's
-last active `issuer-administrator`. The final review makes an issuer-role privilege ceiling and last-issuer-administrator
-protection a Stage 1B entry condition. That would revise this ADR's issuer-role exception, so the
-ADR should not be accepted unchanged.
+**Decision: issuer administration (revised, F-08).**
 
-**Required revision before acceptance (F-08; documentation only, nothing implemented).** This ADR
-stays _Proposed_. It must not be accepted in its current form. The revised decision must:
+1. **Issuer-role privilege ceiling.** Within an issuer, a caller may assign or remove an issuer
+   role, system or custom, only if the role's complete permission set is contained in the permissions
+   the caller currently holds for that issuer. Those are the permissions of the caller's own
+   membership of the issuer, plus their platform-wide permissions after the MFA rule (ADR-030), as
+   `authorizer(principal).can(permission, tenantId)` computes them. The ceiling applies to:
+   - invitations: every requested role;
+   - role changes: every role added and every role removed;
+   - removal from the issuer: every role the user holds there;
+   - enabling or disabling an issuer user's account: every role the user holds, in each of the
+     user's issuers.
+2. **Applies to every caller.** Issuer users and platform users are treated alike, including
+   platform users who have taken control of an issuer (ADR-040). Take control grants nothing, so
+   their ceiling is their own platform permissions. View as issuer stays read-only (ADR-040) and
+   cannot reach these endpoints. Custom roles are created and changed only by holders of
+   `platform.roles.manage`, under the platform ceiling above.
+3. **The last active issuer administrator is protected.** No actor, including a Platform Super
+   Admin, may remove, demote or disable an issuer's last active `issuer-administrator`. "Active"
+   means the account status is `active`. A change is refused when it would leave an issuer that had
+   at least one active `issuer-administrator` with none. The rule holds in every issuer status:
+   `onboarding`, `active`, `suspended`, `offboarding` (pending, ADR-041) and `offboarded`.
+4. **Enforced transactionally in the database.** identity-service checks the rule before writing.
+   The identity database enforces it independently, with deferred constraint triggers on
+   `identity.tenant_role_assignment` (delete, update) and `identity.user_account` (status update).
+   The triggers are checked at commit, so a transaction may replace a user's roles in one step. Each
+   check takes a transaction-scoped advisory lock per issuer, held until commit, so the checks of
+   concurrent transactions run one after another. Under `READ COMMITTED`, which the services use,
+   the second of two concurrent demotions sees the first one's commit and is refused.
+   `SERIALIZABLE` detects the conflict itself. `REPEATABLE READ` would read a stale snapshot, so the
+   check refuses to run under it. A refusal raises SQLSTATE
+   `23514` with constraint name `issuer_last_administrator`; the service maps it to `409` and audits
+   it.
+5. **Offboarded issuers are frozen.** Normal membership administration of an `offboarded` issuer
+   is refused: invitations, role changes and removals. Any exceptional recovery must use a
+   separately authorised and audited mechanism. No such mechanism exists, and this ADR does not
+   create one. While offboarding is pending (`offboarding`, cancellable), membership administration
+   continues under rules 1 to 4.
+6. **Refusals are audited.** Each refusal is recorded as `access.denied` in the issuer's trail,
+   with actor, route and method, and one of these reasons:
+   - `privilege-ceiling`, with `missingPermissions`;
+   - `last-issuer-administrator`, with `source` `service` or `database`;
+   - `issuer-offboarded`;
+   - `self-change`, unchanged.
 
-1. Remove the issuer-role exception. Within an issuer, a holder of `issuer.users.manage` may assign
-   or remove only issuer roles, system or custom, whose permissions they hold in that issuer.
-   Custom roles are created and changed only by holders of `platform.roles.manage` (platform scope,
-   already under this ADR's ceiling), so inside an issuer the escalation path is role assignment.
-2. Protect each issuer's last active `issuer-administrator`: no removal of the role, no disabling
-   of the account, and no demotion that leaves the issuer without one. This mirrors the existing
-   protection for the last Platform Super Admin.
-3. Audit refusals with the existing `access.denied` reasons, or a new reason recorded in the ADR.
-4. Be backed by regression tests for escalation and for last-administrator protection.
+**Why.** Without the ceiling, any holder of `issuer.users.manage`, however narrow their role, could
+make a second account an `issuer-administrator` or hand out permissions they lack. Without the
+last-administrator rule, an issuer could be left with nobody able to administer it, and that could
+only be repaired from the platform. The database rule keeps the invariant if a code path skips the
+service check, and when two administrators are demoted at once.
 
-The revised ADR is a Stage 1B entry condition (ROADMAP "Stage 1B entry conditions", item 3) and
-needs the owner's decision before it is marked Accepted.
+**Consequences.**
+
+- **Platform Administrator can assign no built-in issuer role.** The built-in
+  `platform-administrator` role lacks `authentication.read`, `fraud.rules.read`, `compliance.read`
+  and `reports.read`. Every built-in issuer role contains at least one of them, so today only a
+  Platform Super Admin, or a role holding those permissions, can assign them. Changing the
+  Platform Administrator role would be a separate owner decision; this ADR does not change it.
+- **Built-in Issuer Administrator can assign only part of the catalogue.** It can assign or remove
+  `issuer-administrator`, `fraud-analyst` and `customer-support`. It cannot assign `fraud-manager`
+  (`fraud.rules.manage`), `compliance-officer` (`compliance.manage`), `operations-manager` or
+  `reporting-user` (`reports.export`).
+- **Invited administrators do not count.** An `issuer-administrator` whose account is still
+  `invited` (never signed in) is not active, so an issuer whose only administrator is invited is not
+  yet protected.
+- **Some accounts cannot be disabled.** Disabling an account that is the last active
+  `issuer-administrator` of any issuer, including an offboarded one, is refused. Another active
+  administrator must be added first, or, for an offboarded issuer, the exceptional mechanism of rule
+  5 must be used.
+
+**Limits.** The database enforces the last-administrator rule but not the ceiling, which depends on
+the caller's principal; the ceiling is enforced in identity-service. Whether an issuer is offboarded
+is checked through issuer-service's API before the transaction, because identity-service cannot
+read the issuer schema. If offboarding completes between that check and the commit, the change
+still succeeds. Table owners (the migrator) can disable triggers; service roles cannot.
+
+**Revisions made (the four previously required).**
+
+1. Issuer-role exception removed: rules 1 and 2.
+2. Last active `issuer-administrator` protected against removal, disabling and demotion: rules 3
+   and 4.
+3. Refusals audited with recorded reasons: rule 6.
+4. Regression tests:
+   - `tests/integration/issuer-role-ceiling.test.ts` covers custom and system role escalation,
+     invitations, role changes, take control, last-administrator removal, demotion and disabling,
+     suspended, pending-offboard and offboarded issuers, concurrent demotions at the service and
+     database levels, and audit records.
+   - `tests/integration/identity-escalation.test.ts` covers the existing platform protections.
+   - `tests/system/issuer-management.test.ts` runs against the full stack.
+
+**Status.** _Proposed (revised for F-08)._ Implemented on the F-08 branch for review. Accepting the
+revised ADR, closing F-08 and closing Stage 1B entry condition 3 each need the owner's decision and
+an independent review of the evidence. None has happened.
 
 ### ADR-037 Event ordering is best effort; consumers are idempotent and order-independent — _Proposed_
 
