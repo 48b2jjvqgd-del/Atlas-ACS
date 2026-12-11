@@ -16,6 +16,10 @@
   // Installs the pinned pnpm, dependencies, and a local .env with generated local-only credentials.
   // Infrastructure is not started automatically: run `pnpm infra:up` or `pnpm stack:up` when needed.
   "postCreateCommand": "npm install --global --no-fund --no-audit pnpm@12.16.1 && pnpm install --frozen-lockfile && pnpm setup:env",
+  // Every start: cap Docker's build cache at 2 GB and drop dangling images, so repeated
+  // `pnpm stack:up` rebuilds cannot fill the 32 GB volume. Images in use and volumes are kept.
+  // Best effort: never blocks the Codespace from starting.
+  "postStartCommand": "pnpm docker:clean || true",
   "forwardPorts": [8080, 5173, 4000, 3000, 9090, 15672, 8025, 8180],
   "portsAttributes": {
     "8080": { "label": "Portal (containers)", "onAutoForward": "notify" },

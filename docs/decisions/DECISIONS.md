@@ -7,11 +7,17 @@ Decision log in lightweight ADR form.
   (2026-11-08).
 - **Accepted (general approval)** — approved by the owner as general architectural decisions at the
   Stage 0 final review (2026-11-08); documentation and rationale retained.
-- **Proposed** — awaiting the owner's decision. ADR-024 to ADR-038 are proposed with Stage 1A
+- **Proposed** — awaiting owner approval. ADR-024 to ADR-038 are proposed with Stage 1A
   (024–032 with the Stage 1A delivery, 033–037 from the Stage 1A security remediation, 038 from the
-  final independent review, F-01) and are implemented on the Stage 1A branch for review. None has
-  been accepted yet. Several record residual risks that are accepted only once the owner accepts the
-  ADR.
+  final independent review, F-01) and are implemented on `main` following the Stage 1A merge (PR #7,
+  commit `04f57b2`). None has been accepted yet. Several record residual risks that are accepted
+  only once the owner accepts the ADR. ADR-030 and ADR-038 carry amendments recording the owner-approved F-02 design decisions D-6
+  and D-10 (ADR-039, 2026-12-09). Approving those decisions does not accept either ADR as a whole;
+  both remain _Proposed_.
+- **Accepted (design)** — design approved by the owner; implementation and acceptance evidence
+  outstanding. Nothing described in such an ADR is implemented until its acceptance gates pass and
+  are reviewed. ADR-039 (F-02, 2026-12-09).
+- **Accepted — implemented** — implementation and acceptance evidence completed and reviewed.
 
 | ADR | Decision                                                                     | Status                             |
 | --- | ---------------------------------------------------------------------------- | ---------------------------------- |
@@ -53,6 +59,7 @@ Decision log in lightweight ADR form.
 | 036 | Privilege ceiling and no self-change for platform administration             | Proposed (Stage 1A)                |
 | 037 | Event ordering is best effort; consumers idempotent and order-independent    | Proposed (Stage 1A)                |
 | 038 | Quorum delay queues and at-least-once dead-lettering; versioned topology     | Proposed (Stage 1A)                |
+| 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design)                  |
 
 ---
 
@@ -182,7 +189,7 @@ repository root; its supporting configuration lives under `infrastructure/`.
 **Risk.** It is versioned 0.x, so minor releases may break compatibility. The `^0.16.1` range only admits
 0.16.x patches; minor upgrades arrive as reviewed Dependabot pull requests.
 
-### ADR-019 Valkey instead of Redis — _Accepted, implemented_
+### ADR-019 Valkey instead of Redis — _Accepted — implemented_
 
 **Context.** Redis 8 is licensed under a choice of AGPLv3, RSALv2 or SSPLv1, none of them permissive.
 **Decision.** Use **Valkey** (Linux Foundation, BSD-3-Clause), which is compatible with the Redis
@@ -195,10 +202,25 @@ protocol. **Implementation:**
 - Service-kit dependency, readiness check and connector renamed to `valkey`; the catalogue field is now
   `valkeyPrefix`.
 - Client library unchanged: `ioredis` (MIT). Compatibility was verified by the integration suite
-  against Valkey 9.1.3: connection, authentication failure, key-prefix isolation, and service readiness.
+  against Valkey 9.1.3: connection, authentication failure, key-prefix namespacing, and service
+  readiness.
+
+**Key prefixes are namespacing, not isolation.** Each service's client prefixes its keys
+(`valkeyPrefix`), which keeps keys apart but is not access control: every service still uses the
+same Valkey credential and can read or change any key. Per-service Valkey credentials and ACLs are
+**not implemented**; they remain open as final-review finding F-04 and Stage 1B entry condition 2
+(ROADMAP "Stage 1B entry conditions").
 
 Grafana (AGPLv3, used unmodified as a separate tool) and RabbitMQ (MPL-2.0) remain on the licence
 register for review.
+
+**Evidence.** Accepted at the Stage 0 final review (8 November 2026). CI run `44416149675` passed all
+six jobs on `b8f1a2d202432945af18aad09611ededb6fc421a`, the current `main` HEAD when this evidence was
+recorded (9 December 2026). Its integration job ran `tests/integration/valkey.test.ts`,
+`valkey-outbox.test.ts` and `service-readiness.test.ts` against the Compose `valkey` service. Supporting
+review context: ADR-020's security-release record for Valkey 9.1.3 (approved by the project owner at
+the Stage 0 final review) and PR #6 ("Stage 0 final review"). No separate GitHub review record exists
+for this ADR.
 
 ### ADR-020 Dependency maturity and supply-chain policy — _Accepted_
 
@@ -222,9 +244,9 @@ following are met and recorded:
 
 Register of exceptions:
 
-| Component                             | Version          | Age when adopted               | Advisory (verified upstream)                                                                                                                                                          | Severity | Affected → fixed     | Justification                                                                                                                                                                                                                                       | Testing                                                                                                                          | Approval                                        |
-| ------------------------------------- | ---------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Valkey (`valkey/valkey:9.1.3-alpine`) | 9.1.3, exact tag | 13 days (published 2026-10-26) | GHSA-f4q9-j22m-xqq9, confirmed in the `valkey-io/valkey` repository security advisory (published 2026-10-26). Not yet listed in the GitHub global advisory database at time of check. | High     | `<= 9.1.2` → `9.1.3` | Heap buffer overflow in cluster Pub/Sub message construction that could allow an authenticated client to execute code. ATLAS runs Valkey standalone (not cluster), so exposure is low, but adopting 9.1.2 would knowingly pin a vulnerable release. | Unit, smoke, integration (Valkey connectivity, authentication failure, key-prefix isolation, readiness), E2E, full Compose stack | Project owner, Stage 0 final review, 2026-11-08 |
+| Component                             | Version          | Age when adopted               | Advisory (verified upstream)                                                                                                                                                          | Severity | Affected → fixed     | Justification                                                                                                                                                                                                                                       | Testing                                                                                                                            | Approval                                        |
+| ------------------------------------- | ---------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Valkey (`valkey/valkey:9.1.3-alpine`) | 9.1.3, exact tag | 13 days (published 2026-10-26) | GHSA-f4q9-j22m-xqq9, confirmed in the `valkey-io/valkey` repository security advisory (published 2026-10-26). Not yet listed in the GitHub global advisory database at time of check. | High     | `<= 9.1.2` → `9.1.3` | Heap buffer overflow in cluster Pub/Sub message construction that could allow an authenticated client to execute code. ATLAS runs Valkey standalone (not cluster), so exposure is low, but adopting 9.1.2 would knowingly pin a vulnerable release. | Unit, smoke, integration (Valkey connectivity, authentication failure, key-prefix namespacing, readiness), E2E, full Compose stack | Project owner, Stage 0 final review, 2026-11-08 |
 
 ### ADR-021 Documentation file locations — _Accepted_
 
@@ -385,6 +407,18 @@ disables the rule; `applyMfaPolicy` (service-kit) takes no switch, and a stale
 `PLATFORM_MFA_REQUIRED` in the environment is ignored. Development and test use TOTP-enrolled
 accounts or test tokens whose `amr` includes `otp`. The `amr` rule itself is unchanged in the
 gateway and every service.
+
+**Amended (F-02; owner decision D-6, 2026-12-09; approved design, not implemented).** This amendment
+records decision D-6 of ADR-039. The owner approved that decision only; ADR-030 as a whole remains
+_Proposed_ and is not accepted by it. Approved future design: in production, a person approving a
+replay, discard, offboarding decision or break-glass retirement (ADR-039) must have authenticated with
+phishing-resistant WebAuthn: `amr` contains `hwk`, and `auth_time` from the verified token is within
+the approval freshness limit (its value is an open owner decision; ADR-039). TOTP alone (`otp`)
+will not be enough for these approvals. The approval functions will check this in the database, and
+the identity provider will map its WebAuthn authenticator to the `hwk` AMR reference. **Current
+behaviour:** none of these approval functions exists; only `pwd` and `otp` are mapped; ATLAS does not read `auth_time`. Other environments will keep
+the second-factor rule above for these approvals. The general rule for platform-wide permissions is
+unchanged. Acceptance gate: AM-14 (SECURITY_MODEL "F-02 implementation acceptance matrix"), open.
 
 ### ADR-031 Event contracts may have several producers — _Proposed_
 
@@ -588,3 +622,106 @@ re-created by a version-1 instance cannot outlive it; rollback refuses while ver
 declares the version-1 dead-letter queue, and finishes only after a final empty pass. Replay keeps the
 failure history in `x-atlas-death-history`, because RabbitMQ 4 restarts `x-death` when a replayed
 message dies again.
+
+**Amended (F-02 ninth pass; owner decision D-10, 2026-12-09; approved design, not implemented).**
+This amendment records decision D-10 of ADR-039. The owner approved that decision only; ADR-038 as a
+whole remains _Proposed_ and is not accepted by it.
+
+- **Current behaviour (unchanged until the gates pass):** as described above and in
+  [MESSAGING.md](../architecture/MESSAGING.md). Runtime services declare and bind their own topology
+  with the shared broker account; dead letters are replayed directly from the DLQ with
+  `messaging-topology replay`.
+- **Approved future design:** runtime services will no longer declare queue topology. A separate
+  deploy job, using a `topology_deploy` broker user that exists only in that job, will declare and
+  bind the version-2 queues, exchanges and dead-letter arguments, and runtime service users will hold
+  no configure permission. On start, a consumer will check that its queues exist without redeclaring
+  them and fail closed if they are missing. RabbitMQ's passive declare needs configure permission
+  (ninth-pass finding N9-12), so that check will use read-only management API endpoints or a consume
+  attempt. The version-1 drain, `retire` and `rollback` will move into the deploy job and the operator
+  tool; deleting a queue (configure) will be limited to that job; read still implies purge (residual
+  risk R-04). Direct DLQ replay will be replaced by custody replay (ADR-039). None of this is
+  implemented; acceptance gates AM-16, AM-17, AM-19 and AM-20 are open.
+
+**RabbitMQ version.** The broker facts in this ADR were obtained with RabbitMQ 4.4.0 and remain the
+evidence for the current implementation, which runs `rabbitmq:4.4.0-management-alpine` (pinned by tag
+in `compose.yaml`). **4.4.0 evidence does not satisfy F-02 gate AM-17.** AM-17 requires every broker
+verification to pass on RabbitMQ 4.4.1 pinned by an owner-approved immutable digest. No 4.4.1 digest
+has been approved; changing the image reference is a separately authorised configuration step.
+
+---
+
+## F-02 design decisions (owner-approved design; implementation pending)
+
+### ADR-039 F-02 dead-letter custody, replay, discard and retirement controls — _Accepted (design)_
+
+**Decision (approved design, not implemented).** Dead letters of replayable subscriptions will be
+held in PostgreSQL custody, reachable only through `SECURITY DEFINER` functions owned by
+`atlas_ops_definer` (NOLOGIN). Every replay, discard, offboarding decision and break-glass retirement
+request will be bound to an RFC 8785 (JCS) SHA-256 digest of the request, and the database will
+enforce these approval rules:
+
+- **Replay:** two-person approval in production (the approver differs from the requester).
+  Single-person approval is permitted only in non-production deployments whose
+  `ops.allowed_approval_mode` lists it; the database refuses single-person mode in production.
+- **Discard:** two-person approval in every environment (D-7).
+- **Offboarding decision:** two-person approval in every environment. Retirement binds the digest of
+  this record; a tenant status of `offboarded` alone is not proof of authorised offboarding.
+- **Break-glass retirement:** two-person approval in every environment, bound to the digest of the
+  offboarding decision record. The retirement approver differs from the requester and from both
+  people who approved the offboarding (D-8). Retirement is refused until 7 calendar days after the
+  successful execution of the offboarding decision (D-9).
+- **Every approver** authenticates with a second factor within the approval freshness limit, taken
+  from `auth_time` in verified tokens (not the gateway session time); in production with
+  phishing-resistant WebAuthn, `hwk` (D-6; ADR-030 amendment).
+
+Owner decisions (2026-12-09):
+
+| ID   | Decision                                                                                                                                                                                |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D-1  | `max_replays` = 3 per lineage                                                                                                                                                           |
+| D-2  | Custody payload retention = 30 days                                                                                                                                                     |
+| D-3  | Custody metadata retention = 400 days                                                                                                                                                   |
+| D-4  | `send_window` = 10 minutes                                                                                                                                                              |
+| D-5  | `auto_resend_limit` = 3                                                                                                                                                                 |
+| D-6  | Phishing-resistant WebAuthn (`hwk`) is mandatory for production approvers                                                                                                               |
+| D-7  | Discard requires two-person approval; metadata and audit evidence are retained; the payload is purged only after a successful authorised discard; a discarded record cannot be replayed |
+| D-8  | The retirement approver differs from both people who approved the offboarding                                                                                                           |
+| D-9  | Cooling-off = 7 calendar days from the successful execution of the offboarding decision                                                                                                 |
+| D-10 | Revise ADR-038 so runtime services no longer declare topology                                                                                                                           |
+| D-11 | Request lifetime = 24 hours; execution window = 4 hours                                                                                                                                 |
+
+**Open owner decision.** The value of the approval freshness limit is not set by D-1 to D-11. It
+remains an open owner decision and must be decided and recorded before F02-S3 begins (gate AM-14).
+
+**Why.** The F-02 ninth-pass design validation ("ATLAS F-02 – ninth-pass design validation",
+2026-12-09, held outside the repository) answered the design questions on replay custody, approval,
+the catalogue test and retirement; the owner approved the design with the decisions above. The
+definitions a gate relies on must be recorded in the repository before that gate can pass
+(SECURITY_MODEL "F-02 implementation acceptance matrix", "Design reference").
+No F-02 finding is resolved by this approval. Delivery stays at least
+once; ATLAS does not claim exactly-once delivery.
+
+**Consequences.** Bounded duplicates remain possible on crash paths, so consumers of replayable
+subscriptions stay idempotent (ADR-037). A send already handed to the broker cannot be recalled (at
+most `send_window`). The residual risks of the ninth pass are accepted only when the gates in
+SECURITY_MODEL "F-02 implementation acceptance matrix" pass and are independently reviewed.
+
+**Relationship to ADR-030 and ADR-038.** D-6 and D-10 are recorded as amendments to ADR-030 and
+ADR-038. Approving those two decisions does not accept either ADR as a whole; both remain _Proposed_
+until the owner accepts them separately.
+
+**Scope.** This ADR covers dead-letter custody, replay, discard, the offboarding decision and
+break-glass retirement only. It does **not** decide the tenant-isolation controls for
+`issuer.outbox`, `identity.outbox` or `identity.user_account`. Their design, catalogue entries,
+database-enforced controls and cross-tenant tests remain outstanding parts of Stage 1B entry
+condition 1 and need their own owner-approved decision.
+
+**Current behaviour.** None of the above exists yet. Dead letters stay in the broker DLQs and are
+replayed directly (ADR-038, MESSAGING.md). Issuer offboarding is a single-person operation today: one
+user holding `issuer.status.manage` sets the status to `offboarded`, with no second approver and no
+decision record. The two-person offboarding decision is an approved design, unimplemented until
+F02-S6 and its acceptance gates (AM-13, AM-18) pass.
+
+**Status.** Design only. Nothing in this ADR is implemented; all 22 acceptance gates are open. This
+ADR does not authorise implementation, and it does not resolve or narrow Stage 1B entry condition 1
+(ROADMAP "Stage 1B entry conditions"), which stays open with the other three.
