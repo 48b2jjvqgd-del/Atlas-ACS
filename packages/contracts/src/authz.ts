@@ -346,3 +346,51 @@ export function authorizer(principal: Principal) {
 }
 
 export type Authorizer = ReturnType<typeof authorizer>;
+
+/**
+ * View as issuer (ADR-040): a platform user previews one issuer with one built-in issuer role.
+ *
+ * The narrowed principal is what the portal and every service authorise against while view-as is
+ * on. It never grants more than the user already holds: each role permission is kept only if the
+ * real principal holds it in that issuer. Platform-wide permissions are dropped, so other issuers
+ * become invisible (404), exactly as for a real member of the issuer.
+ */
+export const viewAsRoleKeys = systemRoleKeys.filter(
+  (key) => systemRoles[key].scope === 'tenant',
+) as [SystemRoleKey, ...SystemRoleKey[]];
+
+export const viewAsSchema = z.object({
+  tenantId: z.uuid(),
+  role: z.enum(viewAsRoleKeys),
+});
+export type ViewAs = z.infer<typeof viewAsSchema>;
+
+/** Only platform users who can read every issuer may view as one; the MFA rule applies first. */
+export function canViewAs(principal: Principal): boolean {
+  return principal.status === 'active' && principal.platformPermissions.includes('issuer.read');
+}
+
+export function narrowPrincipal(principal: Principal, viewAs: ViewAs): Principal {
+  const real = authorizer(principal);
+  const permissions = (systemRoles[viewAs.role].permissions as readonly Permission[]).filter(
+    (permission) => real.can(permission, viewAs.tenantId),
+  );
+  return {
+    ...principal,
+    platformPermissions: [],
+    platformRoles: [],
+    tenants: [{ tenantId: viewAs.tenantId, roles: [viewAs.role], permissions }],
+  };
+}
+
+/** `x-atlas-view-as` header value: `<tenantId>;<role>`. */
+export function formatViewAsHeader(viewAs: ViewAs): string {
+  return `${viewAs.tenantId};${viewAs.role}`;
+}
+
+export function parseViewAsHeader(value: string): ViewAs | null {
+  const [tenantId, role, extra] = value.split(';');
+  if (extra !== undefined) return null;
+  const parsed = viewAsSchema.safeParse({ tenantId, role });
+  return parsed.success ? parsed.data : null;
+}

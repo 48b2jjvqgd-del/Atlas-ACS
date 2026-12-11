@@ -16,16 +16,33 @@ import { isSyntheticEmail, syntheticEmailMessage } from '../../synthetic.js';
  * "Tenant" and "issuer" are the same thing: every issuer is one tenant of the platform.
  * A caller without access to an issuer receives 404 for it, never 403, so existence is not leaked.
  */
-export const tenantStatusSchema = z.enum(['onboarding', 'active', 'suspended', 'offboarded']);
+export const tenantStatusSchema = z.enum([
+  'onboarding',
+  'active',
+  'suspended',
+  'offboarding',
+  'offboarded',
+]);
 export type TenantStatus = z.infer<typeof tenantStatusSchema>;
 
-/** Permitted lifecycle transitions. Offboarding is terminal. */
+/**
+ * Permitted lifecycle transitions requested by a user (ADR-041).
+ *
+ * Offboarding has a grace period: an issuer first becomes `offboarding` (pending, behaves as
+ * suspended). Moving it out of `offboarding` cancels the request and is allowed only back to the
+ * status it had before (`pendingOffboarding.restoresTo`). issuer-service itself completes the
+ * offboarding when the grace period ends; `offboarded` is terminal and cannot be requested.
+ */
 export const tenantStatusTransitions: Record<TenantStatus, readonly TenantStatus[]> = {
-  onboarding: ['active', 'offboarded'],
-  active: ['suspended', 'offboarded'],
-  suspended: ['active', 'offboarded'],
+  onboarding: ['active', 'offboarding'],
+  active: ['suspended', 'offboarding'],
+  suspended: ['active', 'offboarding'],
+  offboarding: ['onboarding', 'active', 'suspended'],
   offboarded: [],
 };
+
+/** Statuses an offboarding can be cancelled back to. */
+export const restorableTenantStatusSchema = z.enum(['onboarding', 'active', 'suspended']);
 
 export const internalReferenceSchema = z
   .string()
@@ -45,6 +62,10 @@ export const tenantSummarySchema = z.object({
   isSynthetic: z.boolean(),
   createdAt: isoTimestampSchema,
   updatedAt: isoTimestampSchema,
+  /** Set while status is `offboarding`: when it takes effect, and what cancelling restores. */
+  pendingOffboarding: z
+    .object({ effectiveAt: isoTimestampSchema, restoresTo: restorableTenantStatusSchema })
+    .nullable(),
 });
 
 export type TenantSummary = z.infer<typeof tenantSummarySchema>;
@@ -125,7 +146,8 @@ export const updateTenantBodySchema = z
 
 export const changeTenantStatusBodySchema = z
   .object({
-    status: tenantStatusSchema.exclude(['onboarding']),
+    // `offboarded` is reached only when the grace period ends; `onboarding` only by cancelling.
+    status: tenantStatusSchema.exclude(['offboarded']),
     reason: z.string().trim().min(3).max(500),
   })
   .strict();

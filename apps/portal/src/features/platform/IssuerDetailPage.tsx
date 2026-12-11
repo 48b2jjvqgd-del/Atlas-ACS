@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { Card } from '../../components/Card';
 import { PageHeader } from '../../components/PageHeader';
+import { TakeControlButton, ViewAsIssuerButton } from '../../components/ViewAs';
 import {
   Button,
   ConfirmDialog,
@@ -26,38 +27,49 @@ import { TenantUsers } from '../shared/TenantUsers';
 
 type Tab = 'overview' | 'configuration' | 'users' | 'audit';
 
+/** Status changes a user can ask for from this page (ADR-041: offboarding has a grace period). */
+type Requestable = 'active' | 'suspended' | 'offboarding';
+type Pending = Requestable | 'cancel-offboarding';
+
 const actionFor: Record<
-  Exclude<TenantStatus, 'onboarding'>,
-  { label: string; verb: string; tone: 'primary' | 'danger'; effect: string }
+  Requestable,
+  { label: string; done: string; tone: 'primary' | 'danger'; effect: string }
 > = {
   active: {
     label: 'Activate',
-    verb: 'activate',
+    done: 'activated',
     tone: 'primary',
     effect:
       'The issuer becomes live for authentication (from Stage 1B) and its users keep their access.',
   },
   suspended: {
     label: 'Suspend',
-    verb: 'suspend',
+    done: 'suspended',
     tone: 'danger',
     effect:
-      'Authentication for this issuer stops (from Stage 1B). Its configuration and users are kept and it can be reactivated.',
+      'Authentication for this issuer stops (from Stage 1B). Its configuration and users are kept. You can undo this straight away, or activate the issuer again at any time.',
   },
-  offboarded: {
+  offboarding: {
     label: 'Offboard',
-    verb: 'offboard',
+    done: 'scheduled for offboarding',
     tone: 'danger',
-    effect: 'This is permanent. The issuer can no longer be changed or reactivated.',
+    effect:
+      'Offboarding starts a grace period (7 days by default). Until it ends, the issuer is treated as suspended and you can cancel the offboarding from this page, restoring its current status. When the grace period ends, offboarding is permanent: the issuer can no longer be changed or reactivated.',
   },
 };
+
+const isRequestable = (status: TenantStatus): status is Requestable =>
+  status === 'active' || status === 'suspended' || status === 'offboarding';
 
 export function IssuerDetailPage() {
   const { tenantId = '' } = useParams();
   const { can } = useSession();
   const toast = useToast();
   const [tab, setTab] = useState<Tab>('overview');
-  const [transition, setTransition] = useState<Exclude<TenantStatus, 'onboarding'> | null>(null);
+  const [transition, setTransition] = useState<Pending | null>(null);
+  /** The change just made on this page, offered for one-click undo. */
+  const [undo, setUndo] = useState<{ from: TenantStatus; to: Requestable } | null>(null);
+  const [undoing, setUndoing] = useState(false);
   const [editing, setEditing] = useState(false);
   const { state, reload } = useResource(`issuer:${tenantId}`, (signal) =>
     issuers.get(tenantId, signal),
@@ -73,9 +85,13 @@ export function IssuerDetailPage() {
     );
   }
   const tenant = state.data;
-  const transitions = can('issuer.status.manage', tenantId)
-    ? tenantStatusTransitions[tenant.status]
-    : [];
+  const canManageStatus = can('issuer.status.manage', tenantId);
+  // Out of `offboarding` there is one action, Cancel offboarding; the target is fixed by the server.
+  const transitions =
+    canManageStatus && tenant.status !== 'offboarding'
+      ? tenantStatusTransitions[tenant.status].filter(isRequestable)
+      : [];
+  const pending = tenant.pendingOffboarding;
   const tabs: { id: Tab; label: string }[] = [
     { id: 'overview', label: 'Overview' },
     ...(can('issuer.configuration.read', tenantId)
@@ -104,7 +120,18 @@ export function IssuerDetailPage() {
             <Link to="/platform/issuers" className="text-sm text-ink-muted hover:text-ink">
               All issuers
             </Link>
-            {(transitions as Exclude<TenantStatus, 'onboarding'>[]).map((status) => (
+            {tenant.status !== 'offboarded' && (
+              <>
+                <ViewAsIssuerButton tenantId={tenantId} issuerName={tenant.displayName} />
+                <TakeControlButton tenantId={tenantId} issuerName={tenant.displayName} />
+              </>
+            )}
+            {canManageStatus && pending && (
+              <Button variant="primary" onClick={() => setTransition('cancel-offboarding')}>
+                Cancel offboarding
+              </Button>
+            )}
+            {transitions.map((status) => (
               <Button
                 key={status}
                 variant={actionFor[status].tone === 'danger' ? 'danger' : 'primary'}
@@ -116,6 +143,63 @@ export function IssuerDetailPage() {
           </>
         }
       />
+
+      {undo && (
+        <div
+          role="status"
+          data-testid="status-undo"
+          className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-line-strong bg-surface-raised px-4 py-3 text-sm"
+        >
+          <span className="text-ink">
+            {tenant.displayName} was {actionFor[undo.to].done}. Made a mistake?
+          </span>
+          <span className="ml-auto flex gap-2">
+            <Button variant="ghost" onClick={() => setUndo(null)}>
+              Dismiss
+            </Button>
+            <Button
+              variant="primary"
+              busy={undoing}
+              onClick={async () => {
+                setUndoing(true);
+                try {
+                  await issuers.setStatus(
+                    tenantId,
+                    undo.from as Exclude<TenantStatus, 'offboarded'>,
+                    `Undo: ${actionFor[undo.to].label.toLowerCase()} was made in error`,
+                  );
+                  toast('success', `Undone: ${tenant.displayName} is ${undo.from} again.`);
+                  setUndo(null);
+                  await reload();
+                } catch {
+                  toast('error', 'Could not undo. Use the status buttons above instead.');
+                } finally {
+                  setUndoing(false);
+                }
+              }}
+            >
+              Undo
+            </Button>
+          </span>
+        </div>
+      )}
+
+      {pending && (
+        <div
+          role="status"
+          data-testid="offboarding-pending"
+          className="mb-4 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-ink"
+        >
+          <p className="font-medium">
+            Offboarding takes effect {formatDateTime(pending.effectiveAt)}.
+          </p>
+          <p className="mt-1 text-ink-muted">
+            Until then this issuer is treated as suspended. Cancel the offboarding to restore it to{' '}
+            {pending.restoresTo}. After that time it is permanent.
+          </p>
+        </div>
+      )}
+
       <Tabs tabs={tabs} active={tab} onChange={setTab} />
 
       {tab === 'overview' && (
@@ -194,21 +278,43 @@ export function IssuerDetailPage() {
         </Card>
       )}
 
-      {transition && (
+      {transition === 'cancel-offboarding' && pending && (
+        <ConfirmDialog
+          title={`Cancel offboarding ${tenant.displayName}?`}
+          description={`The issuer returns to ${pending.restoresTo} and will not be offboarded.`}
+          confirmLabel="Cancel offboarding"
+          requireReason
+          onClose={() => setTransition(null)}
+          onConfirm={async (reason) => {
+            await issuers.setStatus(tenantId, pending.restoresTo, reason);
+            toast(
+              'success',
+              `Offboarding cancelled: ${tenant.displayName} is ${pending.restoresTo}.`,
+            );
+            setTransition(null);
+            setUndo(null);
+            await reload();
+          }}
+        />
+      )}
+      {transition && transition !== 'cancel-offboarding' && (
         <ConfirmDialog
           title={`${actionFor[transition].label} ${tenant.displayName}?`}
           description={actionFor[transition].effect}
           confirmLabel={actionFor[transition].label}
           tone={actionFor[transition].tone}
           requireReason
-          {...(transition === 'offboarded'
+          {...(transition === 'offboarding'
             ? { typeToConfirm: tenant.internalReference ?? tenant.slug }
             : {})}
           onClose={() => setTransition(null)}
           onConfirm={async (reason) => {
+            const from = tenant.status;
             await issuers.setStatus(tenantId, transition, reason);
-            toast('success', `${tenant.displayName} is now ${transition}.`);
+            toast('success', `${tenant.displayName} was ${actionFor[transition].done}.`);
             setTransition(null);
+            // Suspending and offboarding can be undone straight away.
+            setUndo(transition === 'active' ? null : { from, to: transition });
             await reload();
           }}
         />

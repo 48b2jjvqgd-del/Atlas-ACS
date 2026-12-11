@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   changeTenantStatusBodySchema,
   createTenantBodySchema,
@@ -68,7 +69,13 @@ export const definition = defineService({
   name: 'issuer-service',
   version: readPackageVersion(import.meta.url),
   dependencies: ['postgres', 'rabbitmq'],
-  configShape: { OUTBOX_RELAY_INTERVAL_MS: positiveIntSchema.default(250) },
+  configShape: {
+    OUTBOX_RELAY_INTERVAL_MS: positiveIntSchema.default(250),
+    /** Offboarding grace period (ADR-041): pending, and cancellable, for this long. */
+    OFFBOARDING_GRACE_PERIOD_MS: positiveIntSchema.default(7 * 24 * 3600_000),
+    /** How often due offboardings are completed. */
+    OFFBOARDING_CHECK_INTERVAL_MS: positiveIntSchema.default(60_000),
+  },
   security: {
     verifyTokens: true,
     calls: ['identity-service'],
@@ -95,6 +102,34 @@ export const definition = defineService({
     });
     relay.start();
     context.onShutdown(() => relay.stop());
+
+    // ---- Offboarding grace period (ADR-041): complete offboardings whose grace period has ended.
+    const completeDueOffboardings = async () => {
+      try {
+        await inScope(pool, systemScope, async (client) => {
+          for (const { before, after } of await repo.completeDueOffboardings(client, 50)) {
+            await audit.record(client, randomUUID(), {
+              actor: { type: 'system', id: 'issuer-service' },
+              tenantId: after.id,
+              action: 'issuer.offboarded',
+              resource: { type: 'issuer', id: after.id, name: after.displayName },
+              outcome: 'success',
+              changes: [{ field: 'status', before: before.status, after: after.status }],
+              reason: 'Offboarding grace period ended',
+            });
+            context.logger.info({ tenantId: after.id }, 'offboarding completed');
+          }
+        });
+      } catch (error) {
+        context.logger.error({ error }, 'completing due offboardings failed; will retry');
+      }
+    };
+    const offboardingTimer = setInterval(
+      () => void completeDueOffboardings(),
+      context.config.OFFBOARDING_CHECK_INTERVAL_MS,
+    );
+    offboardingTimer.unref();
+    context.onShutdown(async () => clearInterval(offboardingTimer));
 
     // ---------------------------------------------------------------- registry
     app.get(
@@ -260,13 +295,26 @@ export const definition = defineService({
               detail: `An issuer cannot move from ${before.status} to ${body.status}`,
             });
           }
-          const after = await repo.updateTenant(client, tenantId, { status: body.status });
-          const action =
-            body.status === 'active'
-              ? 'issuer.activated'
-              : body.status === 'suspended'
-                ? 'issuer.suspended'
-                : 'issuer.offboarded';
+          // Leaving `offboarding` cancels it, and only back to the status it had before.
+          const restoresTo = before.pendingOffboarding?.restoresTo;
+          if (before.status === 'offboarding' && body.status !== restoresTo) {
+            throw new AtlasError('CONFLICT', {
+              detail: `Cancelling this offboarding restores the issuer to ${restoresTo}`,
+            });
+          }
+          let after: TenantSummary;
+          let action: string;
+          if (body.status === 'offboarding') {
+            const effectiveAt = new Date(Date.now() + context.config.OFFBOARDING_GRACE_PERIOD_MS);
+            after = await repo.requestOffboarding(client, tenantId, effectiveAt);
+            action = 'issuer.offboarding-requested';
+          } else if (before.status === 'offboarding') {
+            after = await repo.cancelOffboarding(client, tenantId);
+            action = 'issuer.offboarding-cancelled';
+          } else {
+            after = await repo.updateTenant(client, tenantId, { status: body.status });
+            action = body.status === 'active' ? 'issuer.activated' : 'issuer.suspended';
+          }
           await audit.record(client, request.correlationId, {
             actor: actor(request),
             tenantId,
@@ -274,6 +322,9 @@ export const definition = defineService({
             resource: { type: 'issuer', id: tenantId, name: after.displayName },
             outcome: 'success',
             changes: [{ field: 'status', before: before.status, after: after.status }],
+            ...(after.pendingOffboarding
+              ? { metadata: { effectiveAt: after.pendingOffboarding.effectiveAt } }
+              : {}),
             reason: body.reason,
           });
           return after;

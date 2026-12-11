@@ -60,6 +60,8 @@ Decision log in lightweight ADR form.
 | 037 | Event ordering is best effort; consumers idempotent and order-independent    | Proposed (Stage 1A)                |
 | 038 | Quorum delay queues and at-least-once dead-lettering; versioned topology     | Proposed (Stage 1A)                |
 | 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design)                  |
+| 040 | View as issuer (read-only, narrowed) and take control for platform users     | Proposed (Stage 1A)                |
+| 041 | Offboarding takes effect after a cancellable grace period                    | Proposed (Stage 1A)                |
 
 ---
 
@@ -718,10 +720,84 @@ condition 1 and need their own owner-approved decision.
 
 **Current behaviour.** None of the above exists yet. Dead letters stay in the broker DLQs and are
 replayed directly (ADR-038, MESSAGING.md). Issuer offboarding is a single-person operation today: one
-user holding `issuer.status.manage` sets the status to `offboarded`, with no second approver and no
-decision record. The two-person offboarding decision is an approved design, unimplemented until
+user holding `issuer.status.manage` requests it, with no second approver and no decision record; the
+issuer becomes `offboarding` (pending, cancellable) and issuer-service sets `offboarded` when the
+grace period ends (ADR-041). The two-person offboarding decision is an approved design, unimplemented until
 F02-S6 and its acceptance gates (AM-13, AM-18) pass.
 
 **Status.** Design only. Nothing in this ADR is implemented; all 22 acceptance gates are open. This
 ADR does not authorise implementation, and it does not resolve or narrow Stage 1B entry condition 1
 (ROADMAP "Stage 1B entry conditions"), which stays open with the other three.
+
+### ADR-040 View as issuer (read-only, narrowed) and take control for platform users — _Proposed_
+
+**Decision.** A platform user who holds `issuer.read` platform-wide (after the MFA rule, ADR-030) may
+view the portal as one issuer with one built-in issuer role, to see and test what that role gets.
+The gateway keeps the choice in the server-side session (`PUT` / `DELETE /v1/session/view-as`) and,
+while it is on:
+
+- **Narrows, never widens.** The principal becomes one membership of that issuer with that role's
+  permissions, keeping only those the user already holds in the issuer; platform-wide permissions
+  are dropped (`narrowPrincipal` in `@atlas/contracts`). Other issuers return 404, as for a real
+  member.
+- **Is enforced by every service, not only the portal.** The gateway forwards `x-atlas-view-as:
+<tenantId>;<role>`. Services honour it only with a verified api-gateway service token and only for
+  a principal allowed to view as; anything else is refused (`access.denied`, reason
+  `view-as-refused`). Row-level-security scope follows from the narrowed principal.
+- **Is read-only.** The gateway and the services both refuse every non-GET request (`access.denied`,
+  reason `view-as-read-only`), so no change can be made under an issuer role's name.
+- **Is audited.** `auth.view-as.started` (role, issuer, previous role on a switch) and
+  `auth.view-as.ended` (`exited`, or `no-longer-permitted` when the user loses the right mid-session)
+  are recorded in the issuer's trail. The actor is always the real user.
+
+**Why.** Platform staff need to check what each issuer role sees and is refused, without shared test
+accounts or real issuer credentials. Narrowing a real session keeps one identity, one audit actor and
+the existing permission checks, instead of a second sign-in path.
+
+**Limits.** Built-in issuer roles only (custom roles are not offered). A service that later calls
+another service on a user's behalf must forward `x-atlas-view-as` too, or the callee would see the
+user's full access; no service does so today. The portal still shows write controls the role would
+have; the request is refused and the banner explains why.
+
+**Take control (companion mode).** A user allowed to view as may instead take control of an issuer
+(`PUT` / `DELETE /v1/session/control`). The issuer workspace then opens on that issuer with the
+user's own, unchanged permissions, and changes are allowed. It grants nothing: platform permissions
+already apply to every issuer, and the services authorise every request exactly as before, so each
+change is audited under the user's own identity. The gateway records `auth.control.started` (issuer,
+platform roles) and `auth.control.ended` (`exited`, `switched` or `no-longer-permitted`). View-as and
+take control are mutually exclusive; starting one ends the other.
+
+**Status.** Proposed: implemented and covered by unit tests (contracts, service-kit access control,
+gateway), not yet reviewed or accepted by the owner.
+
+### ADR-041 Offboarding takes effect after a cancellable grace period — _Proposed_
+
+**Decision.** Requesting offboarding no longer offboards an issuer at once. The issuer becomes
+`offboarding` (pending) for a grace period, `OFFBOARDING_GRACE_PERIOD_MS` (default 7 days). During it
+the issuer is treated as suspended, and a holder of `issuer.status.manage` can cancel, which restores
+exactly the status it had before (`onboarding`, `active` or `suspended`). When the grace period ends,
+issuer-service completes the offboarding: the issuer becomes `offboarded`, which stays terminal and
+irreversible. `offboarded` can no longer be requested directly.
+
+- **Database.** `issuer.tenant` gains `offboard_at` and `status_before_offboarding`; a constraint
+  keeps them set exactly while the status is `offboarding`.
+- **Completion.** issuer-service checks every `OFFBOARDING_CHECK_INTERVAL_MS` (default 1 minute) and
+  completes due offboardings with row locks (`SKIP LOCKED`), so several instances never complete one
+  twice.
+- **Audit.** `issuer.offboarding-requested` (with `effectiveAt`), `issuer.offboarding-cancelled` (by
+  the user, with their reason) and `issuer.offboarded` (actor `system` / `issuer-service`, reason
+  "Offboarding grace period ended").
+- **Portal.** Offboard still needs a reason and the typed issuer reference, and explains the grace
+  period. While pending, the issuer page shows when offboarding takes effect and a Cancel offboarding
+  action. Suspending and offboarding also offer a one-click Undo right after the change.
+
+**Why.** A mistaken offboard was unrecoverable. A grace period keeps offboarding final while
+leaving time to correct an error, and the pending state stops authentication like a suspension.
+
+**Relation to ADR-039.** ADR-039's two-person offboarding decision is unchanged and still design
+only. When it is implemented, the approval should be required to request offboarding, and the
+retirement waiting period (D-9) counts from completion, not from the request.
+
+**Status.** Proposed: implemented and covered by a system test (request, refusal of a direct
+`offboarded`, refusal of the wrong cancel target, cancel) and a manual check of completion; not yet
+reviewed or accepted by the owner.

@@ -25,9 +25,18 @@ export function totp(key, time = Date.now()) {
   return String((digest.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, '0');
 }
 
-const remaining = 30 - (Math.floor(Date.now() / 1000) % 30);
+// Keycloak also accepts the code during the next 30 s period (realm otpPolicyLookAheadWindow: 1),
+// so a code stays usable until the end of that period. With under 20 s left, wait for a fresh code
+// so there is always at least ~50 s to type it.
+const secondsLeft = () => 30 - (Math.floor(Date.now() / 1000) % 30);
+if (secondsLeft() < 20) {
+  console.log(`Waiting ${secondsLeft()}s for a fresh one-time code...`);
+  await new Promise((resolve) => setTimeout(resolve, secondsLeft() * 1000 + 200));
+}
 console.log(`Password (all synthetic accounts): ${password}`);
-console.log(`One-time code (platform accounts):  ${totp(secret)}  (valid ~${remaining}s)`);
+console.log(
+  `One-time code (platform accounts):  ${totp(secret)}  (usable for ~${secondsLeft() + 30}s, once)`,
+);
 console.log('Accounts: super.admin@atlas.test, platform.admin@atlas.test, tech.admin@atlas.test,');
 console.log(
   '          admin@northstar.test, support@northstar.test, admin@meridian.test, ... (docs/DEVELOPMENT.md)',

@@ -7,6 +7,7 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
+import type { ViewAs } from '@atlas/contracts';
 import type { Redis } from 'ioredis';
 
 /**
@@ -37,6 +38,10 @@ export interface SessionRecord {
   authenticatedAt: number;
   absoluteExpiresAt: number;
   idleExpiresAt: number;
+  /** View as issuer (ADR-040): the issuer and role the user is previewing, read-only. */
+  viewAs?: { tenantId: string; role: ViewAs['role']; startedAt: number };
+  /** Take control (ADR-040): the issuer the user is working in with their own access. */
+  control?: { tenantId: string; startedAt: number };
 }
 
 export interface LoginState {

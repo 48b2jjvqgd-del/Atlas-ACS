@@ -301,9 +301,10 @@ outstanding and need their own owner-approved decision. Earlier investigation of
 an approved design.
 
 **Current offboarding behaviour.** Issuer offboarding is a single-person operation today: one user
-holding `issuer.status.manage` sets the status to `offboarded`. The approved design requires a
-two-person offboarding decision in every environment; it is not enforced until F02-S6 and its gates
-(AM-13, AM-18) pass.
+holding `issuer.status.manage` requests it, the issuer becomes `offboarding` (pending, treated as
+suspended, cancellable back to its previous status) and issuer-service sets `offboarded` when the
+grace period ends (ADR-041, _Proposed_). The approved design requires a two-person offboarding
+decision in every environment; it is not enforced until F02-S6 and its gates (AM-13, AM-18) pass.
 
 **Proposed implementation sequence (summary).** Design decisions D-1 to D-11 are owner-approved;
 this implementation sequence is a **proposal awaiting separate owner approval**. The detail is in the

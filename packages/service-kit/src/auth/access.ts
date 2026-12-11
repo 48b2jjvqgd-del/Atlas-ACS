@@ -1,10 +1,14 @@
 import {
   authorizer,
+  canViewAs,
   headers,
+  narrowPrincipal,
+  parseViewAsHeader,
   type Authorizer,
   type Permission,
   type Principal,
   type ServiceName,
+  type ViewAs,
 } from '@atlas/contracts';
 import { tenantIdSchema } from '@atlas/schemas';
 import { AtlasError } from '@atlas/shared';
@@ -54,6 +58,8 @@ declare module 'fastify' {
     /** The user's resolved principal (MFA rules applied). */
     principal: Principal | null;
     authz: Authorizer | null;
+    /** Set while a platform user views as an issuer role (ADR-040); principal is then narrowed. */
+    viewAs: ViewAs | null;
     /**
      * Checks a permission for the current user, optionally within a tenant, throwing the
      * appropriate 403/404 (and recording the denial) when it does not hold.
@@ -69,7 +75,13 @@ export interface PrincipalResolver {
 
 export interface AccessDeniedEvent {
   request: FastifyRequest;
-  reason: 'forbidden' | 'tenant-not-accessible' | 'no-account' | 'caller-not-allowed';
+  reason:
+    | 'forbidden'
+    | 'tenant-not-accessible'
+    | 'no-account'
+    | 'caller-not-allowed'
+    | 'view-as-refused'
+    | 'view-as-read-only';
   permission?: Permission;
   tenantId?: string;
 }
@@ -99,6 +111,7 @@ export function installAccessControl(app: FastifyInstance, options: AccessContro
   app.decorateRequest('user', null);
   app.decorateRequest('principal', null);
   app.decorateRequest('authz', null);
+  app.decorateRequest('viewAs', null);
   app.decorateRequest('authorize', async function () {
     throw new AtlasError('INTERNAL_ERROR');
   });
@@ -162,7 +175,32 @@ export function installAccessControl(app: FastifyInstance, options: AccessContro
       );
       return;
     }
-    const principal = applyMfaPolicy(resolved, user.amr);
+    let principal = applyMfaPolicy(resolved, user.amr);
+    request.principal = principal; // the real user, so refusals below are attributed to them
+
+    // 3a. View as issuer (ADR-040): only from the gateway, only ever narrowing, never writing.
+    const viewAsValue = request.headers[headers.viewAs];
+    if (viewAsValue !== undefined) {
+      const viewAs = typeof viewAsValue === 'string' ? parseViewAsHeader(viewAsValue) : null;
+      if (verified.caller !== 'api-gateway' || !viewAs || !canViewAs(principal)) {
+        await deny(
+          { request, reason: 'view-as-refused' },
+          new AtlasError('FORBIDDEN', { detail: 'View as issuer is not permitted here' }),
+        );
+        return;
+      }
+      if (!['GET', 'HEAD'].includes(request.method)) {
+        await deny(
+          { request, reason: 'view-as-read-only', tenantId: viewAs.tenantId },
+          new AtlasError('FORBIDDEN', {
+            detail: 'Read-only while viewing as an issuer. Exit view-as to make changes.',
+          }),
+        );
+        return;
+      }
+      principal = narrowPrincipal(principal, viewAs);
+      request.viewAs = viewAs;
+    }
     request.principal = principal;
     const authz = authorizer(principal);
     request.authz = authz;

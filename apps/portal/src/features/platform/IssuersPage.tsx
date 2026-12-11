@@ -70,6 +70,7 @@ export function IssuersPage() {
             <option value="onboarding">Onboarding</option>
             <option value="active">Active</option>
             <option value="suspended">Suspended</option>
+            <option value="offboarding">Offboarding pending</option>
             <option value="offboarded">Offboarded</option>
           </Select>
         </div>
