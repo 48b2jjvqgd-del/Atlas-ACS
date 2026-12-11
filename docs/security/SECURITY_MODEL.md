@@ -220,8 +220,9 @@ are identical in structure and are exercised with each service's own credentials
 
 ### Row-level security coverage by table
 
-Every table in the three schemas that use a tenant context, as implemented on the Stage 1A branch
-(migrations under `database/migrations/`). "Tenant data" means rows attributable to one issuer.
+Every table in the three schemas that use a tenant context, as implemented on `main` following the
+Stage 1A merge (PR #7, commit `04f57b2`; migrations under `database/migrations/`). "Tenant data"
+means rows attributable to one issuer.
 
 | Table                               | Tenant data?                  | Tenant column                        | RLS                                          | Implication of the current state                                                                                                                                                           |
 | ----------------------------------- | ----------------------------- | ------------------------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -303,6 +304,92 @@ The same requirement as ROADMAP "Stage 1B entry conditions", item 1. Nothing her
   - for minimised tables, a test asserts that no tenant-attributable content is stored.
 - No claim of universal RLS coverage, or of complete tenant isolation, until this is independently
   reviewed.
+
+#### F-02 implementation acceptance matrix
+
+The owner approved the F-02 design for dead-letter custody, replay, discard and break-glass
+retirement on 2026-12-09 (ADR-039, _Accepted (design)_). **Nothing below is implemented, and all 22
+gates are open.** A gate passes only when its test has run against the named real service in CI at a
+recorded commit and an independent reviewer has checked the evidence. Ninth-pass prototype results
+are design evidence and pass no gate. "PostgreSQL" means `postgres:18.6-alpine` as pinned in
+`compose.yaml`; "RabbitMQ" means RabbitMQ 4.4.1 pinned by an owner-approved immutable digest (AM-17).
+The "F-02 activity" column refers to the proposed F-02 implementation sequence, F02-S0 to F02-S7
+(F02-S0 preconditions, F02-S1 digest and catalogue, F02-S2 custody core, F02-S3 requests and
+approvals, F02-S4 broker identity and topology, F02-S5 ingest and executor, F02-S6 retention, discard
+and retirement, F02-S7 closing review; summary in ROADMAP "F-02 design status and proposed implementation
+sequence"). The sequence is a proposal awaiting separate owner approval, and each activity requires
+explicit owner authorisation before work on it begins.
+
+**Design reference.** The ninth-pass identifiers used below are defined in the owner's design
+document "ATLAS F-02 – ninth-pass design validation" (2026-12-09), which is held outside the
+repository. They are: open items O-1 to O-3, residual risks R-01 to R-12 and R-IDEM, assumptions A-1
+to A-5, broker checks B1–B24, crash points K1–K13, state transitions T1–T12 and findings N9-05 to
+N9-12. Referencing that document does not pass, narrow or close any gate. A gate can pass only once
+every definition and expected result it relies on is recorded in the repository, so that the gate
+can be assessed from the repository alone.
+
+**Open owner decision: approval freshness limit.** ADR-039 and the ADR-030 amendment require
+approvers to have authenticated within an approval freshness limit. D-1 to D-11 do not set its value.
+It remains an open owner decision and must be decided and recorded before F02-S3 begins; AM-14
+cannot pass without it.
+
+**Scope.** This matrix covers the ADR-039 design only. It does not cover `issuer.outbox`,
+`identity.outbox` or `identity.user_account`: their tenant-isolation design, catalogue entries,
+database-enforced controls and cross-tenant tests remain outstanding under the F-02 requirement above
+and need their own owner-approved decision.
+
+**Current behaviour.** None of the controls below is enforced. Dead letters stay in the broker DLQs
+and are replayed directly (MESSAGING.md). Issuer offboarding is a single-person operation: one user
+holding `issuer.status.manage` sets the status to `offboarded`. The two-person offboarding decision
+is approved design only, until F02-S6 and gates AM-13 and AM-18 pass.
+
+**Approval rules (ADR-039).** Replay: two-person in production; single-person only in non-production
+deployments whose `ops.allowed_approval_mode` lists it. Discard: two-person in every environment.
+Offboarding decision: two-person in every environment. Break-glass retirement: two-person in every
+environment; the approver differs from the requester and from both offboarding approvers; refused
+until 7 calendar days after the offboarding decision was executed. Production approvers need `hwk`.
+
+| Gate  | Covers                                                       | Required test and evidence                                                                                                                                                                                                                                                                                                                       | Real service         | F-02 activity                                              |
+| ----- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------- | ---------------------------------------------------------- |
+| AM-01 | D-1 replay limit                                             | A 4th attempt reservation is refused by both the `CHECK` and the composite foreign key, each tested with the other disabled; concurrent reservations never exceed 3                                                                                                                                                                              | PostgreSQL           | F02-S2                                                     |
+| AM-02 | D-4, D-5, O-2                                                | `replay_send` refuses a send outside `send_window`, a `send_seq` above 1 + `auto_resend_limit`, and a send violating `(send_seq = 1) = (authorised_by = 'claim')`                                                                                                                                                                                | PostgreSQL           | F02-S2                                                     |
+| AM-03 | D-11                                                         | A claim after `expires_at` (24 h) or `execute_before` (4 h) is refused; times from the database clock; short-TTL fixtures, no clock shifting                                                                                                                                                                                                     | PostgreSQL           | F02-S3                                                     |
+| AM-04 | RFC 8785 digest, R-11                                        | Published cyberphone vectors at a pinned commit; Trail of Bits `rfc8785` oracle in CI; duplicate keys, lone surrogates and non-NFC input rejected; the full 100-million-line ES6 number file                                                                                                                                                     | none (library)       | F02-S1                                                     |
+| AM-05 | Digest bound to columns                                      | `CHECK` refuses a row whose digest is not the SHA-256 of its JCS text, or whose text disagrees with the enforcement columns                                                                                                                                                                                                                      | PostgreSQL           | F02-S1                                                     |
+| AM-06 | O-1, N9-05, N9-06                                            | Claim/revoke/execute race of at least 1,000 iterations with diagnostics captured; no empty or inconsistent result; outcome counts recorded                                                                                                                                                                                                       | PostgreSQL           | F02-S3                                                     |
+| AM-07 | End-to-end crash matrix K1–K13                               | Kill the executor at each crash point; assert custody state, no loss, duplicates within the bound                                                                                                                                                                                                                                                | PostgreSQL, RabbitMQ | F02-S5                                                     |
+| AM-08 | Generations, occurrence key, N9-07                           | Re-dead-lettering creates a new generation; repeated ingest of one occurrence is a no-op; an unknown attempt reference leaves no orphan row                                                                                                                                                                                                      | PostgreSQL           | F02-S2                                                     |
+| AM-09 | State machine T1–T12                                         | Every allowed transition succeeds; every other pair is refused; `discarded` has no exit                                                                                                                                                                                                                                                          | PostgreSQL           | F02-S2                                                     |
+| AM-10 | R-IDEM, R-03, A-4                                            | Every consumer of a replayable subscription is fed an already-applied event and a duplicate send; no second side effect                                                                                                                                                                                                                          | PostgreSQL, RabbitMQ | F02-S5                                                     |
+| AM-11 | D-2, D-3, O-3                                                | Payloads purged at 30 days only in terminal states; metadata at 400 days; non-terminal records never purged; audit chain intact                                                                                                                                                                                                                  | PostgreSQL           | F02-S6                                                     |
+| AM-12 | D-7, O-3                                                     | Discard needs two people in every environment; the payload is purged only after the authorised discard succeeds; metadata and audit evidence kept; replay of a discarded record refused                                                                                                                                                          | PostgreSQL           | F02-S6                                                     |
+| AM-13 | Approval rules (replay, discard, offboarding, retirement)    | Replay: approver ≠ requester in production and single-person mode refused there; single-person replay only in non-production where `ops.allowed_approval_mode` lists it. Discard, offboarding decision and retirement: two-person in every environment, single-person attempts refused. One approval per person                                  | PostgreSQL           | F02-S3 (replay); F02-S6 (discard, offboarding, retirement) |
+| AM-14 | Authentication freshness, D-6, A-1                           | `auth_time` read from verified tokens, not session creation; `max_age` and `prompt=login` yield a new `auth_time`; refresh keeps it; WebAuthn mapped to `hwk`; production refuses `otp`-only approvers; tested against the freshness limit once the owner has decided it                                                                         | Keycloak, PostgreSQL | F02-S3                                                     |
+| AM-15 | F-02 catalogue coverage, R-09, R-10                          | Catalogue test reads the `pg_rewrite` rule tree; every negative fixture fails it; unknown node tags fail closed; `reg*` and `oid` types refused; `pg_depend` cross-check; custody tables catalogued                                                                                                                                              | PostgreSQL           | F02-S1, then every activity                                |
+| AM-16 | Broker isolation B1–B24, part of entry condition 4, A-2, A-3 | Per-service users; least-privilege permissions; forged `user-id` refused; audit-service checks the producer; the custody secret is mounted only in the custody workload                                                                                                                                                                          | RabbitMQ             | F02-S4                                                     |
+| AM-17 | Pinned broker gate                                           | All required broker verification passes on the owner-approved `rabbitmq:4.4.1-management-alpine@sha256:<approved digest>`: ADR-038 facts, B1–B24, R-04, N9-12 and the F02-S4 and F02-S5 isolation and adversarial tests (AM-07, AM-10, AM-16, AM-19, AM-20, AM-22); the running image digest is verified in each run; 4.4.0 results do not count | RabbitMQ             | passes no earlier than F02-S5; F02-S0 is a baseline only   |
+| AM-18 | Retirement, D-8, D-9, R-07                                   | `offboarded` status alone refused; a two-person offboarding decision digest required; the approver differs from both offboarding approvers; refused before 7 days; outbox snapshot recorded                                                                                                                                                      | PostgreSQL, Valkey   | F02-S6                                                     |
+| AM-19 | R-04                                                         | A static test finds no purge or delete call in custody code; the depth-versus-events alarm fires on a test purge                                                                                                                                                                                                                                 | RabbitMQ             | F02-S4                                                     |
+| AM-20 | D-10, R-05                                                   | Runtime users have no configure permission; a consumer fails closed if its queue is missing; only the deploy job holds `topology_deploy`                                                                                                                                                                                                         | RabbitMQ             | F02-S4                                                     |
+| AM-21 | F-02 cross-tenant, R-08                                      | In a tenant-A context the service role cannot read, change or delete tenant-B custody, request and approval rows in any state                                                                                                                                                                                                                    | PostgreSQL           | F02-S1, F02-S2                                             |
+| AM-22 | R-06                                                         | Revocation after a claim stops further automatic re-sends; an in-flight send completes within `send_window`                                                                                                                                                                                                                                      | PostgreSQL, RabbitMQ | F02-S5                                                     |
+
+**Pinned broker gate (AM-17).** The ninth-pass broker results came from RabbitMQ 4.4.0 and do not
+satisfy it. F02-S0 resolves the `rabbitmq:4.4.1-management-alpine` digest again, verifies the
+multi-platform index and each platform manifest CI uses, records the index digest and the
+platform-specific manifest digests, and presents the proposed pin for explicit owner approval before
+`compose.yaml` or CI configuration is changed. F02-S0 may then run `broker-restart.test.ts` and
+`messaging-migration.test.ts` on the approved image as a **preliminary baseline**; that does not pass
+AM-17. Every test run verifies the digest of the image the running container actually used and fails
+on a mismatch. A later change of image or digest reopens AM-17 and every broker gate that depends on
+it. A digest resolved during design (2026-12-09) is reference information only and is not approved.
+
+**Traceability of the ninth-pass items.** Open items: O-1 → AM-06; O-2 → AM-02; O-3 → AM-11, AM-12,
+AM-18. Residual risks: R-01 (a compromised API or executor can forge assertions) is outside F-02 and
+tracked under production hardening; R-02 (one person, two accounts) → AM-14 plus joiner review;
+R-03 → AM-07, AM-10; R-04 → AM-19; R-05 → AM-20; R-06 → AM-22; R-07 → AM-18; R-08 → AM-11, AM-21;
+R-09, R-10 → AM-15; R-11 → AM-04; R-12 → AM-13. Assumptions: A-1 → AM-14; A-2, A-3 → AM-16;
+A-4 → AM-10; A-5 (the reviewed eighth-pass text) → reviewer sign-off.
 
 ### The remaining boundary, precisely
 
@@ -519,6 +606,13 @@ cannot know which tenants they belong to.
   the broker is recovering can take up to the broker's 3-minute dead-letter confirm timeout to arrive.
   Rolling back to the version-1 queue topology reintroduces the at-most-once loss window. See
   [MESSAGING.md](../architecture/MESSAGING.md#limitations).
+- **F-02 dead-letter custody: residual risks of the approved design** (ADR-039; not implemented;
+  accepted only once the acceptance gates pass and are independently reviewed). Read permission on a RabbitMQ queue also allows purging it, so the
+  planned custody identity could empty a DLQ; the design requires that custody code never purges and
+  that a depth-versus-events alarm detects a purge (R-04, AM-19). A replay send already handed to the broker cannot be recalled by
+  revocation; the window is at most `send_window`, 10 minutes (R-06, AM-22). Break-glass retirement
+  will not see the gateway's Valkey outbox or messages in flight in the broker; the design records a
+  snapshot in the request and shows it to the approvers, and F-03 remains open (R-07, AM-18).
 - **One Valkey credential for all services.** Compose gives every service the same `VALKEY_URL`
   (database 0, one password), including services that do not use Valkey. Any compromised service can
   therefore: delete, reorder or inject entries in the gateway's audit outbox (`outbox`,

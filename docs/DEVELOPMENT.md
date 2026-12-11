@@ -29,6 +29,22 @@ URLs look like `https://<codespace-name>-<port>.app.github.dev` and are private 
 Data-store and broker ports are deliberately not forwarded. Allow at least 8 GB RAM: the full stack with
 Keycloak uses about 5 GB.
 
+**Ports and sign-in in a Codespace.**
+
+- Container mode (`pnpm stack:up`): portal on 8080, gateway on 4000, Keycloak on 8180.
+- Host mode (`pnpm dev:portal`): portal on 5173.
+- Signing in from a local browser needs 8080 and 8180 forwarded to the **same local port numbers**
+  (check the _Local Address_ column of the **Ports** panel): sign-in redirects use
+  `http://localhost:8080` and `http://localhost:8180`, and fail if either is mapped to another port.
+- Forwarded `app.github.dev` URLs and `localhost` URLs are different access paths. The Keycloak
+  redirect and the portal callback are configured with `localhost` URLs on fixed ports, so opening
+  the portal through an `app.github.dev` URL does not by itself show that sign-in will work. For the
+  documented sign-in workflow, use the `localhost` forwarding above.
+- Jaeger (16686) is optional and not forwarded by default; add it with **Forward a Port** if needed.
+- Disk space is limited. Docker images, containers and build cache share the Codespace's disk with
+  the workspace, and a full `pnpm stack:up` build can use several GB. Check free space with
+  `df -h /workspaces` before rebuilding.
+
 Containers use `restart: unless-stopped`, so a running stack comes back by itself after the Codespace
 restarts. Stop it with `pnpm stack:down` or `pnpm infra:down` when you don't need it. To reclaim disk
 space after image rebuilds, run `docker builder prune -a -f`; never prune volumes, which hold local data.
