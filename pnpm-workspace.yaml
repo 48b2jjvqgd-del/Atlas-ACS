@@ -11,6 +11,14 @@ allowBuilds:
   # protobufjs (via OpenTelemetry) runs an optional postinstall that is not needed at runtime.
   protobufjs: false
 
+# Security pins (ADR-020). Each entry is exact, scoped to the range its dependents declare, and is
+# removed once the dependents' normal resolution reaches a fixed version.
+#   cross-spawn: GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh (high) fixed in 7.1.0 and
+#   GHSA-w3gc-668g-rf8f (high) fixed in 7.1.1. Reached only through eslint (development only).
+#   7.1.1 is pinned rather than 7.1.2 because 7.1.2 was under two weeks old when this was written.
+overrides:
+  cross-spawn@^7.0.6: 7.1.1
+
 minimumReleaseAgeExclude:
   - '@tailwindcss/node@4.3.5'
   - '@tailwindcss/oxide-android-arm64@4.3.5'
