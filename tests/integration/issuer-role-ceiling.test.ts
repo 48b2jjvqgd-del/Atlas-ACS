@@ -62,6 +62,8 @@ const actor = {
   platformAdmin: randomUUID(),
   userManager: randomUUID(),
   issuerAdmin: randomUUID(),
+  // Manages platform users and, platform-wide, issuer users, but holds no fraud permissions.
+  platformUserManager: randomUUID(),
 };
 const allPlatform = permissionKeys.filter((p) => permissionAllowsScope(p, 'platform'));
 const userManagerPermissions: Permission[] = [
@@ -92,6 +94,18 @@ const actors: Record<string, Principal> = {
       roles: [roleKey.userManager],
       permissions: userManagerPermissions,
     })),
+  }),
+  [actor.platformUserManager]: principal({
+    userId: actor.platformUserManager,
+    email: `pum.${suffix}@ceiling.test`,
+    platformRoles: [`platform-user-manager-${suffix}`],
+    platformPermissions: [
+      ...systemRoles['technical-administrator'].permissions,
+      'platform.users.read',
+      'platform.users.manage',
+      'issuer.users.read',
+      'issuer.users.manage',
+    ] as Permission[],
   }),
   [actor.issuerAdmin]: principal({
     userId: actor.issuerAdmin,
@@ -574,6 +588,89 @@ describe('database enforcement of the last administrator (F-08)', () => {
     ).rejects.toMatchObject({ code: '23514', constraint: 'user_account_not_reinvited' });
   });
 
+  it('sees every membership whatever tenant context the transaction declared', async () => {
+    // The account is the only administrator of t; the transaction is scoped to another issuer.
+    const { t, id } = await soleAdmin();
+    const client = new pg.Client(db.roleUrl('identity-service'));
+    await client.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT identity.begin_tenant_context('tenant', ARRAY[$1]::uuid[])`, [
+        randomUUID(),
+      ]);
+      await client.query(`UPDATE identity.user_account SET status = 'disabled' WHERE id = $1`, [
+        id,
+      ]);
+      await expect(client.query('COMMIT')).rejects.toMatchObject({ ...violation, detail: t });
+    } finally {
+      await client.end();
+    }
+  });
+
+  it('refuses deleting the account of the last active administrator (cascade)', async () => {
+    const { id } = await soleAdmin();
+    await expect(
+      asService((c) =>
+        c.query('DELETE FROM identity.user_account WHERE id = $1', [id]).then(() => undefined),
+      ),
+    ).rejects.toMatchObject(violation);
+    expect(await statusOfUser(id)).toBe('active');
+  });
+
+  it('refuses to check under REPEATABLE READ, whose snapshot could be stale', async () => {
+    const { t, id } = await soleAdmin();
+    const second = randomUUID();
+    await insertUser(second, `rr-${randomBytes(3).toString('hex')}`);
+    await grant(second, t, 'issuer-administrator');
+    const client = new pg.Client(db.roleUrl('identity-service'));
+    await client.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      await client.query(`SELECT identity.begin_tenant_context('all', '{}'::uuid[])`);
+      await client.query('DELETE FROM identity.tenant_role_assignment WHERE user_id = $1', [id]);
+      await expect(client.query('COMMIT')).rejects.toThrow(/READ COMMITTED or SERIALIZABLE/);
+    } finally {
+      await client.end();
+    }
+    expect(await rolesOf(id, t)).toEqual(['issuer-administrator']);
+  });
+
+  it('under SERIALIZABLE, exactly one of two concurrent demotions commits', async () => {
+    for (let round = 0; round < 5; round++) {
+      const t = randomUUID();
+      const [x, y] = [randomUUID(), randomUUID()];
+      await insertUser(x, `ser-x-${round}-${suffix}`);
+      await insertUser(y, `ser-y-${round}-${suffix}`);
+      await grant(x, t, 'issuer-administrator');
+      await grant(y, t, 'issuer-administrator');
+      const clients = [
+        new pg.Client(db.roleUrl('identity-service')),
+        new pg.Client(db.roleUrl('identity-service')),
+      ];
+      await Promise.all(clients.map((c) => c.connect()));
+      try {
+        for (const [c, id] of [
+          [clients[0]!, x],
+          [clients[1]!, y],
+        ] as const) {
+          await c.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+          await c.query(`SELECT identity.begin_tenant_context('all', '{}'::uuid[])`);
+          await c.query('DELETE FROM identity.tenant_role_assignment WHERE user_id = $1', [id]);
+        }
+        const outcomes = await Promise.allSettled(clients.map((c) => c.query('COMMIT')));
+        expect(
+          outcomes.filter((o) => o.status === 'fulfilled'),
+          `round ${round}`,
+        ).toHaveLength(1);
+        const refused = outcomes.find((o) => o.status === 'rejected') as PromiseRejectedResult;
+        // SSI (40001) or the constraint (23514), depending on timing; never both committed.
+        expect(['40001', '23514']).toContain((refused.reason as { code: string }).code);
+      } finally {
+        await Promise.all(clients.map((c) => c.end()));
+      }
+    }
+  });
+
   it('serialises concurrent demotions: exactly one of two commits, whatever the order', async () => {
     for (let round = 0; round < 10; round++) {
       const t = randomUUID();
@@ -615,6 +712,113 @@ describe('database enforcement of the last administrator (F-08)', () => {
       );
       expect(left.rows[0].n).toBe(1);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------- account status
+
+describe('account enable and disable across every membership (F-08)', () => {
+  async function platformRole(userId: string, role: string) {
+    await migrator((c) =>
+      c.query(
+        `INSERT INTO identity.platform_role_assignment (user_id, role_key, granted_by) VALUES ($1, $2, 'test')`,
+        [userId, role],
+      ),
+    );
+  }
+  async function freshTenant(status: TenantStatus = 'active') {
+    const t = randomUUID();
+    statusOf.set(t, status);
+    return t;
+  }
+  async function account(label: string) {
+    const id = randomUUID();
+    await insertUser(id, `${label}-${randomBytes(3).toString('hex')}`);
+    return id;
+  }
+
+  it('checks the issuer-role ceiling for a platform user’s issuer memberships, both ways', async () => {
+    // A platform user (technical-administrator) who is also a Fraud Manager in issuer A.
+    const hybrid = await account('hybrid');
+    await platformRole(hybrid, 'technical-administrator');
+    await grant(hybrid, A, 'fraud-manager');
+
+    // The caller passes the platform ceiling but lacks fraud.rules.manage in A.
+    const since = new Date();
+    const disable = await setStatus(actor.platformUserManager, hybrid, 'disabled');
+    expect(disable.status).toBe(403);
+    expect(disable.body.detail).toMatch(/fraud\.rules\.manage/);
+    expect(await statusOfUser(hybrid)).toBe('active');
+    const [refused] = await refusals(A, 'privilege-ceiling', since);
+    expect(refused?.actor.id).toBe(actor.platformUserManager);
+
+    // A caller holding everything may disable; re-enabling is checked the same way.
+    expect((await setStatus(actor.superAdmin, hybrid, 'disabled')).status).toBe(200);
+    expect((await setStatus(actor.platformUserManager, hybrid, 'active')).status).toBe(403);
+    expect(await statusOfUser(hybrid)).toBe('disabled');
+    expect((await setStatus(actor.superAdmin, hybrid, 'active')).status).toBe(200);
+  });
+
+  it('still needs platform user management for the platform roles', async () => {
+    // An issuer user manager who could manage the membership cannot touch a platform user.
+    const hybrid = await account('hybrid-platform');
+    await platformRole(hybrid, 'technical-administrator');
+    await grant(hybrid, A, 'customer-support');
+    expect((await setStatus(actor.issuerAdmin, hybrid, 'disabled')).status).toBe(403);
+    expect(await statusOfUser(hybrid)).toBe('active');
+  });
+
+  it('checks every issuer for a user with memberships in several issuers, and audits in that issuer', async () => {
+    const [x, y] = [await freshTenant(), await freshTenant('suspended')];
+    const multi = await account('multi');
+    await grant(multi, x, 'customer-support'); // within an Issuer Administrator's ceiling
+    await grant(multi, y, 'fraud-manager'); // not: fraud.rules.manage
+    const caller = randomUUID();
+    actors[caller] = principal({
+      userId: caller,
+      email: `multi-admin.${suffix}@ceiling.test`,
+      tenants: [x, y].map((tenantId) => ({
+        tenantId,
+        roles: ['issuer-administrator'],
+        permissions: issuerAdminPermissions,
+      })),
+    });
+    const since = new Date();
+    expect((await setStatus(caller, multi, 'disabled')).status).toBe(403);
+    expect(await statusOfUser(multi)).toBe('active');
+    expect(await refusals(y, 'privilege-ceiling', since)).toHaveLength(1);
+    expect(await refusals(x, 'privilege-ceiling', since)).toHaveLength(0);
+  });
+
+  it('protects a last administrator in one issuer even when the user is only a member elsewhere', async () => {
+    const [x, y] = [await freshTenant(), await freshTenant()];
+    const split = await account('split');
+    await grant(split, x, 'issuer-administrator'); // the only active administrator of x
+    await grant(split, y, 'fraud-analyst');
+    const since = new Date();
+    expect((await setStatus(actor.superAdmin, split, 'disabled')).status).toBe(409);
+    expect(await statusOfUser(split)).toBe('active');
+    expect(await refusals(x, 'last-issuer-administrator', since)).toHaveLength(1);
+    // Once x has another active administrator, the account can be disabled.
+    const other = await account('other-admin');
+    await grant(other, x, 'issuer-administrator');
+    expect((await setStatus(actor.superAdmin, split, 'disabled')).status).toBe(200);
+  });
+
+  it('protects a last issuer administrator who also holds platform roles', async () => {
+    const z = await freshTenant('offboarding');
+    const hybridAdmin = await account('hybrid-admin');
+    await platformRole(hybridAdmin, 'technical-administrator');
+    await grant(hybridAdmin, z, 'issuer-administrator');
+    const since = new Date();
+    expect((await setStatus(actor.superAdmin, hybridAdmin, 'disabled')).status).toBe(409);
+    expect(await refusals(z, 'last-issuer-administrator', since)).toHaveLength(1);
+  });
+
+  it('gives a platform user who has taken control nothing extra when disabling', async () => {
+    // platform-administrator lacks authentication.read and fraud.rules.read (fraud-analyst).
+    expect((await setStatus(actor.platformAdmin, member.analyst, 'disabled')).status).toBe(403);
+    expect(await statusOfUser(member.analyst)).toBe('active');
   });
 });
 

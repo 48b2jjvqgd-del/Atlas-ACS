@@ -541,8 +541,10 @@ demoted or disabled. Refusals are audited (`access.denied`, reason `privilege-ce
    - invitations: every requested role;
    - role changes: every role added and every role removed;
    - removal from the issuer: every role the user holds there;
-   - enabling or disabling an issuer user's account: every role the user holds, in each of the
-     user's issuers.
+   - enabling or disabling an account: every role the user holds, in each of the user's issuers,
+     together with `issuer.users.manage` in each of them. This applies whether or not the account
+     also holds platform roles; platform roles additionally need `platform.users.manage` within the
+     platform ceiling.
 2. **Applies to every caller.** Issuer users and platform users are treated alike, including
    platform users who have taken control of an issuer (ADR-040). Take control grants nothing, so
    their ceiling is their own platform permissions. View as issuer stays read-only (ADR-040) and
@@ -574,6 +576,8 @@ demoted or disabled. Refusals are audited (`access.denied`, reason `privilege-ce
    - `privilege-ceiling`, with `missingPermissions`;
    - `last-issuer-administrator`, with `source` `service` or `database`;
    - `issuer-offboarded`;
+   - `last-platform-super-admin` (the account-status refusal of the platform rule above, now
+     audited);
    - `self-change`, unchanged.
 
 **Why.** Without the ceiling, any holder of `issuer.users.manage`, however narrow their role, could

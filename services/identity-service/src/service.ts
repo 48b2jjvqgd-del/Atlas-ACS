@@ -173,7 +173,11 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
       async function denyEscalation(
         request: FastifyRequest,
         reason:
-          'privilege-ceiling' | 'self-change' | 'last-issuer-administrator' | 'issuer-offboarded',
+          | 'privilege-ceiling'
+          | 'self-change'
+          | 'last-issuer-administrator'
+          | 'last-platform-super-admin'
+          | 'issuer-offboarded',
         detail: string,
         tenantId?: string,
         extra: Record<string, string> = {},
@@ -662,8 +666,10 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
             inScope(pool, systemScope, async (client) => {
               const user = await repo.findUser(client, userId);
               if (!user) throw new AtlasError('NOT_FOUND');
-              // Platform users are managed by platform user administrators; issuer users by those
-              // who manage users in *every* issuer the user belongs to.
+              // An account's status affects everything it holds. Platform roles need a platform
+              // user administrator within the platform ceiling; every issuer membership needs
+              // issuer.users.manage in that issuer and the issuer-role ceiling there (F-08),
+              // whether or not the account also holds platform roles.
               const platformRoles = await repo.platformRolesOf(client, userId);
               const tenants = await repo.tenantsOf(client, userId);
               if (platformRoles.length > 0 || tenants.length === 0) {
@@ -675,23 +681,24 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
                 );
                 if (body.status === 'disabled' && platformRoles.includes('platform-super-admin')) {
                   if ((await repo.countActiveSuperAdmins(client, userId)) === 0) {
-                    throw new AtlasError('CONFLICT', {
-                      detail: 'At least one active Platform Super Admin must remain',
-                    });
+                    await denyEscalation(
+                      request,
+                      'last-platform-super-admin',
+                      'At least one active Platform Super Admin must remain',
+                    );
                   }
                 }
-              } else {
-                for (const tenantId of tenants) {
-                  await request.authorize('issuer.users.manage', tenantId);
-                  // Disabling or re-enabling takes away or gives back every role the user holds.
-                  await assertWithinIssuerCeiling(
-                    request,
-                    client,
-                    tenantId,
-                    await repo.tenantRolesOf(client, userId, tenantId),
-                    body.status === 'disabled' ? 'Disabling this user' : 'Enabling this user',
-                  );
-                }
+              }
+              for (const tenantId of tenants) {
+                await request.authorize('issuer.users.manage', tenantId);
+                // Disabling or re-enabling takes away or gives back every role the user holds.
+                await assertWithinIssuerCeiling(
+                  request,
+                  client,
+                  tenantId,
+                  await repo.tenantRolesOf(client, userId, tenantId),
+                  body.status === 'disabled' ? 'Disabling this user' : 'Enabling this user',
+                );
               }
               // Whoever the caller is, an issuer's last active administrator stays enabled.
               if (body.status === 'disabled' && user.status === 'active') {
