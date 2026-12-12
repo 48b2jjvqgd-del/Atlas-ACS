@@ -522,7 +522,9 @@ drift from the contracts.
 2026-12-11 for final-review finding F-08. The revision applies the owner's F-08 decisions of that
 date and makes the four revisions this ADR previously listed as required before acceptance (see
 "Revisions made" below). The ADR stays _Proposed_: the owner has approved the decisions it applies,
-but has not accepted the revised ADR, and F-08 is not closed by it.
+but has not accepted the revised ADR, and F-08 is not closed by it. Amended on 2026-12-12 with
+the owner's decisions of that date: corrections F1 and F2 to the database check (rule 4) and the
+onboarding scope (rule 3).
 
 **Decision: platform administration (unchanged).** A caller may grant or remove platform roles,
 change the status of a platform user, or create or change a role only within the permissions they
@@ -555,6 +557,10 @@ demoted or disabled. Refusals are audited (`access.denied`, reason `privilege-ce
    means the account status is `active`. A change is refused when it would leave an issuer that had
    at least one active `issuer-administrator` with none. The rule holds in every issuer status:
    `onboarding`, `active`, `suspended`, `offboarding` (pending, ADR-041) and `offboarded`.
+   Including `onboarding` is an owner decision (2026-12-12). The rule does not require any issuer,
+   onboarding or otherwise, to have an administrator: an issuer with none is administered as
+   usual, and the rule starts to protect its administrator once one is active. Whether activation
+   should require an active administrator is a separate question, not decided here.
 4. **Enforced transactionally in the database.** identity-service checks the rule before writing.
    The identity database enforces it independently, with deferred constraint triggers on
    `identity.tenant_role_assignment` (delete, update) and `identity.user_account` (status update).
@@ -563,9 +569,21 @@ demoted or disabled. Refusals are audited (`access.denied`, reason `privilege-ce
    concurrent transactions run one after another. Under `READ COMMITTED`, which the services use,
    the second of two concurrent demotions sees the first one's commit and is refused.
    `SERIALIZABLE` detects the conflict itself. `REPEATABLE READ` would read a stale snapshot, so the
-   check refuses to run under it. A refusal raises SQLSTATE
-   `23514` with constraint name `issuer_last_administrator`; the service maps it to `409` and audits
-   it.
+   check refuses to run under it with SQLSTATE `25000` (`invalid_transaction_state`) and no
+   constraint name; the transaction rolls back, and the service treats it as an internal error, not
+   as a last-administrator refusal, and records no such audit event (correction F2). A
+   last-administrator refusal raises SQLSTATE `23514` with constraint name
+   `issuer_last_administrator`; the service maps it to `409` and audits it.
+
+   The two trigger functions are `SECURITY DEFINER`, owned by the migrator, which row-level
+   security does not restrict, so they see every membership of the issuer whatever tenant context
+   the transaction declared. The shared check function they call,
+   `identity.assert_issuer_keeps_administrator`, is `SECURITY INVOKER` (correction F1): called from
+   a trigger it runs with the migrator's rights; called directly by a service role, which is
+   granted `EXECUTE` on every function, it runs under that role's row-level security and so cannot
+   reveal whether another issuer has an active administrator. All four functions have a fixed
+   `search_path`.
+
 5. **Offboarded issuers are frozen.** Normal membership administration of an `offboarded` issuer
    is refused: invitations, role changes and removals. Any exceptional recovery must use a
    separately authorised and audited mechanism. No such mechanism exists, and this ADR does not
@@ -620,8 +638,9 @@ still succeeds. Table owners (the migrator) can disable triggers; service roles 
 4. Regression tests:
    - `tests/integration/issuer-role-ceiling.test.ts` covers custom and system role escalation,
      invitations, role changes, take control, last-administrator removal, demotion and disabling,
-     suspended, pending-offboard and offboarded issuers, concurrent demotions at the service and
-     database levels, and audit records.
+     onboarding, suspended, pending-offboard and offboarded issuers, an onboarding issuer with no
+     administrator, concurrent demotions at the service and database levels, the function security
+     modes and direct calls (F1), the `REPEATABLE READ` refusal (F2), and audit records.
    - `tests/integration/identity-escalation.test.ts` covers the existing platform protections.
    - `tests/system/issuer-management.test.ts` runs against the full stack.
 

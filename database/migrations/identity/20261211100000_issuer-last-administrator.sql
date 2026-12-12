@@ -12,30 +12,39 @@
 --     level) each check reads after the previous transaction committed: of two concurrent
 --     demotions the first commits and the second finds no administrator left and is refused.
 --     SERIALIZABLE detects the same conflict itself (serialisation failure). REPEATABLE READ would
---     read a stale snapshot, so the check refuses to run under it (fails closed). It takes no row
---     locks: locking another administrator's row would deadlock with a concurrent demotion.
---   * A refusal is SQLSTATE 23514 (check_violation) with constraint name issuer_last_administrator
---     and the issuer id as its DETAIL.
+--     read a stale snapshot, so the check refuses to run under it (fails closed) with SQLSTATE
+--     25000 (invalid_transaction_state) and no constraint name, so it is never mistaken for a
+--     last-administrator refusal. It takes no row locks: locking another administrator's row would
+--     deadlock with a concurrent demotion.
+--   * A last-administrator refusal is SQLSTATE 23514 (check_violation) with constraint name
+--     issuer_last_administrator and the issuer id as its DETAIL.
 --   * Removing the role of an account that is still `invited` (never signed in) is not checked: it
 --     was never an active administrator. An account can therefore no longer return to `invited`,
 --     which would otherwise let a transaction slip an active administrator past the check.
---   * The rule holds for issuers in every status. identity-service cannot read issuer status
---     (issuer schema), and offboarded issuers are frozen by identity-service (ADR-036, rule 5).
+--   * The rule holds for issuers in every status, onboarding included (owner decision,
+--     12 December 2026): it never requires an issuer to have an administrator, it only stops the
+--     last active one being removed, demoted or disabled. identity-service cannot read issuer
+--     status (issuer schema), and offboarded issuers are frozen by identity-service (ADR-036,
+--     rule 5).
 --
--- The check functions are SECURITY DEFINER (owned by the migrator, which row-level security does
--- not restrict) so they see every membership of the issuer whatever tenant context the calling
--- transaction declared. They can only run as triggers.
+-- The two trigger functions are SECURITY DEFINER (owned by the migrator, which row-level security
+-- does not restrict) so they see every membership of the issuer whatever tenant context the
+-- calling transaction declared; trigger functions cannot be called directly. The shared check,
+-- assert_issuer_keeps_administrator, is SECURITY INVOKER: called from a trigger it runs with the
+-- trigger function's (migrator's) rights, but a direct call by a service role runs with that
+-- role's rights under row-level security, so it cannot reveal another issuer's administrators.
+-- (Service roles are granted EXECUTE on every function after each migration, so REVOKE alone
+-- would not keep it from them.)
 
 -- Up Migration
 CREATE FUNCTION identity.assert_issuer_keeps_administrator(p_tenant_id uuid) RETURNS void
-  LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   remaining integer;
 BEGIN
   IF current_setting('transaction_isolation') = 'repeatable read' THEN
     RAISE EXCEPTION 'issuer administrator changes need READ COMMITTED or SERIALIZABLE isolation'
-      USING ERRCODE = 'check_violation', CONSTRAINT = 'issuer_last_administrator',
-            DETAIL = p_tenant_id::text;
+      USING ERRCODE = 'invalid_transaction_state';
   END IF;
   PERFORM pg_advisory_xact_lock(
     hashtextextended('atlas.identity.issuer-administrators:' || p_tenant_id::text, 0));

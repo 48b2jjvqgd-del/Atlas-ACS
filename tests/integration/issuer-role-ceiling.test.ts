@@ -28,8 +28,9 @@ import { infrastructure } from './env.js';
  *    hold for that issuer: invitations, role changes, removal, disabling; platform users who have
  *    taken control of the issuer included.
  *  - Nobody, Platform Super Admins included, removes, demotes or disables an issuer's last active
- *    issuer-administrator, in active, suspended and pending-offboard issuers; the database enforces
- *    it at commit, including under concurrent demotions.
+ *    issuer-administrator, in onboarding, active, suspended and pending-offboard issuers; the
+ *    database enforces it at commit, including under concurrent demotions. It never requires an
+ *    issuer to have an administrator (owner decision, 12 December 2026).
  *  - Offboarded issuers' memberships are frozen.
  *  - Every refusal is audited in the issuer's trail.
  */
@@ -38,12 +39,14 @@ let tokens: Awaited<ReturnType<typeof createTestIssuer>>;
 let service: Awaited<ReturnType<typeof createService>>;
 
 const suffix = randomBytes(3).toString('hex');
-const tenant: Record<'active' | 'suspended' | 'offboarding' | 'offboarded', string> = {
-  active: randomUUID(),
-  suspended: randomUUID(),
-  offboarding: randomUUID(),
-  offboarded: randomUUID(),
-};
+const tenant: Record<'onboarding' | 'active' | 'suspended' | 'offboarding' | 'offboarded', string> =
+  {
+    onboarding: randomUUID(),
+    active: randomUUID(),
+    suspended: randomUUID(),
+    offboarding: randomUUID(),
+    offboarded: randomUUID(),
+  };
 const statusOf = new Map<string, TenantStatus>(
   Object.entries(tenant).map(([status, id]) => [id, status as TenantStatus]),
 );
@@ -215,6 +218,11 @@ beforeAll(async () => {
     ),
   );
 
+  service = await startService(db.roleUrl('identity-service'));
+}, 120_000);
+
+/** identity-service against the test database, as `databaseUrl`'s role and connection options. */
+async function startService(databaseUrl: string) {
   const idp = {
     ensureUser: async () => randomUUID(),
     sendInvitation: async () => true,
@@ -250,13 +258,13 @@ beforeAll(async () => {
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   };
-  service = await createService(
+  return createService(
     createIdentityService({ identityProvider: idp }),
     {
       ATLAS_ENV: 'test',
       LOG_LEVEL: 'silent',
       PORT: '0',
-      DATABASE_URL: db.roleUrl('identity-service'),
+      DATABASE_URL: databaseUrl,
       RABBITMQ_URL: infrastructure.rabbitmqUrl,
       OIDC_ISSUER_URL: TEST_ISSUER,
       SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
@@ -271,7 +279,7 @@ beforeAll(async () => {
       },
     },
   );
-}, 120_000);
+}
 
 afterAll(async () => {
   await service?.stop();
@@ -405,7 +413,7 @@ describe('issuer-role privilege ceiling (F-08)', () => {
 // ---------------------------------------------------------------------------- last administrator
 
 describe('last active issuer administrator (F-08)', () => {
-  it.each(['active', 'suspended', 'offboarding'] as const)(
+  it.each(['onboarding', 'active', 'suspended', 'offboarding'] as const)(
     'cannot be removed, demoted or disabled by anyone in a %s issuer',
     async (status) => {
       const t = tenant[status];
@@ -433,6 +441,26 @@ describe('last active issuer administrator (F-08)', () => {
     expect((await setRoles(actor.superAdmin, A, first, ['fraud-analyst'])).status).toBe(200);
     expect((await setRoles(actor.superAdmin, A, second, ['fraud-analyst'])).status).toBe(409);
     expect((await setRoles(actor.superAdmin, A, first, ['issuer-administrator'])).status).toBe(200);
+  });
+
+  it('does not require an onboarding issuer to have an administrator', async () => {
+    // Owner decision (12 December 2026): the rule applies to onboarding issuers, but only stops
+    // the last active administrator being removed; an issuer with none is administered as usual.
+    const t = randomUUID();
+    statusOf.set(t, 'onboarding');
+    const someone = randomUUID();
+    await insertUser(someone, `onboarding-member-${suffix}`);
+    await grant(someone, t, 'fraud-analyst');
+    expect((await setRoles(actor.superAdmin, t, someone, ['reporting-user'])).status).toBe(200);
+    expect((await setStatus(actor.superAdmin, someone, 'disabled')).status).toBe(200);
+    expect((await setStatus(actor.superAdmin, someone, 'active')).status).toBe(200);
+    expect((await remove(actor.superAdmin, t, someone)).status).toBe(204);
+    expect((await invite(actor.superAdmin, t, ['reporting-user'])).status).toBe(201);
+    // Once it has an active administrator, that administrator is protected.
+    const admin = randomUUID();
+    await insertUser(admin, `onboarding-admin-${suffix}`);
+    await grant(admin, t, 'issuer-administrator');
+    expect((await remove(actor.superAdmin, t, admin)).status).toBe(409);
   });
 
   it('still lets an invited (never signed in) administrator be removed', async () => {
@@ -628,11 +656,142 @@ describe('database enforcement of the last administrator (F-08)', () => {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
       await client.query(`SELECT identity.begin_tenant_context('all', '{}'::uuid[])`);
       await client.query('DELETE FROM identity.tenant_role_assignment WHERE user_id = $1', [id]);
-      await expect(client.query('COMMIT')).rejects.toThrow(/READ COMMITTED or SERIALIZABLE/);
+      const refusal = await client.query('COMMIT').then(
+        () => undefined,
+        (error: unknown) => error as { code?: string; constraint?: string; message?: string },
+      );
+      // F2: invalid_transaction_state, not a last-administrator refusal (an administrator remains).
+      expect(refusal?.message).toMatch(/READ COMMITTED or SERIALIZABLE/);
+      expect(refusal?.code).toBe('25000');
+      expect(refusal?.constraint).toBeUndefined();
     } finally {
       await client.end();
     }
     expect(await rolesOf(id, t)).toEqual(['issuer-administrator']);
+  });
+
+  it('fails a REPEATABLE READ request safely, without a misleading last-administrator audit', async () => {
+    // identity-service never uses REPEATABLE READ; force it on a second instance's connections.
+    const { t, id } = await soleAdmin();
+    const second = randomUUID();
+    await insertUser(second, `rr-svc-${randomBytes(3).toString('hex')}`);
+    await grant(second, t, 'issuer-administrator');
+    const url = new URL(db.roleUrl('identity-service'));
+    url.searchParams.set('options', '-c default_transaction_isolation=repeatable\\ read');
+    const rr = await startService(url.toString());
+    const since = new Date();
+    try {
+      const response = await rr.app.inject({
+        method: 'PUT',
+        url: `/v1/tenants/${t}/users/${id}/roles`,
+        headers: {
+          authorization: `Bearer ${await tokens.serviceToken('api-gateway', 'identity-service')}`,
+          'x-atlas-user-token': await tokens.userToken(actor.superAdmin, { amr: ['pwd', 'otp'] }),
+          'content-type': 'application/json',
+        },
+        payload: { roles: ['fraud-analyst'] },
+      });
+      // The service's own check passes (another administrator exists); the database refuses the
+      // isolation level at commit and the request fails as an internal error, not a 409.
+      expect(response.statusCode).toBe(500);
+    } finally {
+      await rr.stop();
+    }
+    expect(await rolesOf(id, t)).toEqual(['issuer-administrator']);
+    expect(await refusals(t, 'last-issuer-administrator', since)).toHaveLength(0);
+  });
+
+  it('keeps the check function SECURITY INVOKER and the trigger functions SECURITY DEFINER', async () => {
+    const functions = await migrator((c) =>
+      c.query<{ name: string; definer: boolean; owner: string; config: string[] | null }>(
+        `SELECT p.proname AS name, p.prosecdef AS definer, pg_get_userbyid(p.proowner) AS owner,
+                p.proconfig AS config
+           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'identity'
+            AND p.proname IN ('assert_issuer_keeps_administrator',
+                              'issuer_administrator_assignment_removed',
+                              'issuer_administrator_deactivated',
+                              'enforce_user_account_not_reinvited')
+          ORDER BY p.proname`,
+      ),
+    );
+    expect(functions.rows).toEqual([
+      {
+        name: 'assert_issuer_keeps_administrator',
+        definer: false,
+        owner: 'atlas_migrator',
+        config: ['search_path=pg_catalog, pg_temp'],
+      },
+      {
+        name: 'enforce_user_account_not_reinvited',
+        definer: false,
+        owner: 'atlas_migrator',
+        config: ['search_path=pg_catalog, pg_temp'],
+      },
+      {
+        name: 'issuer_administrator_assignment_removed',
+        definer: true,
+        owner: 'atlas_migrator',
+        config: ['search_path=pg_catalog, pg_temp'],
+      },
+      {
+        name: 'issuer_administrator_deactivated',
+        definer: true,
+        owner: 'atlas_migrator',
+        config: ['search_path=pg_catalog, pg_temp'],
+      },
+    ]);
+  });
+
+  it('reveals nothing about another issuer when the service role calls the check directly', async () => {
+    // F1: a direct call runs with identity-service's rights, under row-level security.
+    const withAdmin = await soleAdmin();
+    const withoutAdmin = randomUUID();
+    const own = await soleAdmin();
+    async function directCall(context: string, target: string) {
+      const client = new pg.Client(db.roleUrl('identity-service'));
+      await client.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(`SELECT identity.begin_tenant_context('tenant', ARRAY[$1]::uuid[])`, [
+          context,
+        ]);
+        return await client
+          .query('SELECT identity.assert_issuer_keeps_administrator($1)', [target])
+          .then(
+            () => 'passed',
+            (error: { code?: string; constraint?: string }) => `${error.code}:${error.constraint}`,
+          );
+      } finally {
+        await client.query('ROLLBACK').catch(() => undefined);
+        await client.end();
+      }
+    }
+    const refused = '23514:issuer_last_administrator';
+    // From inside its own issuer, the caller sees only what it may already read there…
+    expect(await directCall(own.t, own.t)).toBe('passed');
+    // …and another issuer looks the same whether or not it has an administrator.
+    expect(await directCall(own.t, withAdmin.t)).toBe(refused);
+    expect(await directCall(own.t, withoutAdmin)).toBe(refused);
+    // Row-level security still applies to the service role's direct reads.
+    const client = new pg.Client(db.roleUrl('identity-service'));
+    await client.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT identity.begin_tenant_context('tenant', ARRAY[$1]::uuid[])`, [
+        own.t,
+      ]);
+      const visible = await client.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM identity.tenant_role_assignment WHERE tenant_id = $1',
+        [withAdmin.t],
+      );
+      expect(visible.rows[0]?.n).toBe(0);
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      await client.end();
+    }
+    // Calls through the trigger functions still see every issuer (see the tests above).
+    expect(withAdmin.id).toBeDefined();
   });
 
   it('under SERIALIZABLE, exactly one of two concurrent demotions commits', async () => {
