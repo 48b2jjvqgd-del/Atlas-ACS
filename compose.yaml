@@ -266,6 +266,10 @@ services:
       DB_PASSWORD_IDENTITY_SERVICE: ${DB_PASSWORD_IDENTITY_SERVICE:?run pnpm setup:env}
       DB_PASSWORD_REPORTING_SERVICE: ${DB_PASSWORD_REPORTING_SERVICE:?run pnpm setup:env}
       DB_PASSWORD_AUDIT_SERVICE: ${DB_PASSWORD_AUDIT_SERVICE:?run pnpm setup:env}
+      # Platform logins (D-9, ADR-042): the only logins that may declare platform-wide scope.
+      DB_PASSWORD_ISSUER_SERVICE_PLATFORM: ${DB_PASSWORD_ISSUER_SERVICE_PLATFORM:?run pnpm setup:env}
+      DB_PASSWORD_IDENTITY_SERVICE_PLATFORM: ${DB_PASSWORD_IDENTITY_SERVICE_PLATFORM:?run pnpm setup:env}
+      DB_PASSWORD_AUDIT_SERVICE_PLATFORM: ${DB_PASSWORD_AUDIT_SERVICE_PLATFORM:?run pnpm setup:env}
     depends_on:
       postgres:
         condition: service_healthy
@@ -419,6 +423,7 @@ services:
       <<: *service-env
       PORT: 4008
       DATABASE_URL: postgres://atlas_issuer_service:${DB_PASSWORD_ISSUER_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      PLATFORM_DATABASE_URL: postgres://atlas_issuer_service_platform:${DB_PASSWORD_ISSUER_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_ISSUER_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4008:4008']
 
@@ -452,6 +457,7 @@ services:
       <<: *service-env
       PORT: 4010
       DATABASE_URL: postgres://atlas_identity_service:${DB_PASSWORD_IDENTITY_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      PLATFORM_DATABASE_URL: postgres://atlas_identity_service_platform:${DB_PASSWORD_IDENTITY_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4010:4010']
 
@@ -485,6 +491,7 @@ services:
       <<: *service-env
       PORT: 4012
       DATABASE_URL: postgres://atlas_audit_service:${DB_PASSWORD_AUDIT_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      PLATFORM_DATABASE_URL: postgres://atlas_audit_service_platform:${DB_PASSWORD_AUDIT_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_AUDIT_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4012:4012']
 

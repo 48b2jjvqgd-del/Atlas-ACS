@@ -18,6 +18,7 @@ export type InfrastructureDependency = 'postgres' | 'valkey' | 'rabbitmq';
 /** Environment variables that may carry credentials. Each also accepts a NAME_FILE variant. */
 export const secretEnvironmentKeys = [
   'DATABASE_URL',
+  'PLATFORM_DATABASE_URL',
   'VALKEY_URL',
   'RABBITMQ_URL',
   'SERVICE_CLIENT_SECRET',
@@ -102,6 +103,11 @@ export function baseConfigShape(defaultPort: number) {
 
 export type BaseConfig = z.infer<z.ZodObject<ReturnType<typeof baseConfigShape>>> & {
   DATABASE_URL?: string;
+  /**
+   * The service's platform login (D-9, ADR-042): the only connection that may declare
+   * platform-wide scope. Required exactly when the catalogue sets postgresPlatformScope.
+   */
+  PLATFORM_DATABASE_URL?: string;
   VALKEY_URL?: string;
   RABBITMQ_URL?: string;
   SERVICE_CLIENT_SECRET?: string;
@@ -129,7 +135,7 @@ export function loadServiceConfig<TShape extends z.ZodRawShape>(
     ),
   );
   const prefix = serviceEnvironmentPrefix(service);
-  for (const key of ['DATABASE_URL', 'SERVICE_CLIENT_SECRET'] as const) {
+  for (const key of ['DATABASE_URL', 'PLATFORM_DATABASE_URL', 'SERVICE_CLIENT_SECRET'] as const) {
     for (const suffix of ['', '_FILE']) {
       const specific = cleaned[`${prefix}_${key}${suffix}`];
       if (specific !== undefined) {
@@ -153,6 +159,13 @@ export function loadServiceConfig<TShape extends z.ZodRawShape>(
   for (const dependency of dependencies) {
     const key = dependencyUrlKeys[dependency];
     dependencyShape[key] = dependencyUrlSchemas[key];
+  }
+
+  if (
+    dependencies.includes('postgres') &&
+    serviceCatalog[service].dataStores.postgresPlatformScope
+  ) {
+    dependencyShape.PLATFORM_DATABASE_URL = dependencyUrlSchemas.DATABASE_URL;
   }
 
   const callsServices = (security.calls?.length ?? 0) > 0;

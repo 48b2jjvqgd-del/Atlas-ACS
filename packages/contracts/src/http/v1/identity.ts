@@ -82,6 +82,13 @@ export const platformUserSchema = userSummarySchema.extend({ roles: z.array(role
 export type PlatformUser = z.infer<typeof platformUserSchema>;
 export const listPlatformUsersResponseSchema = successEnvelope(z.array(platformUserSchema));
 
+/**
+ * A user as one issuer sees them (D-15, ADR-043): relative to the membership in that issuer, so
+ * an issuer cannot learn anything about the account from before it joined. Until the person
+ * signs in after joining, `displayName` is the email address, `status` is `invited` and
+ * `lastSignInAt` is null, whether the account is new, exists elsewhere, or is disabled.
+ * `createdAt` is when the membership began. Platform views (`platformUserSchema`) are unchanged.
+ */
 export const tenantUserSchema = userSummarySchema.extend({
   tenantId: tenantIdSchema,
   roles: z.array(roleKeySchema),

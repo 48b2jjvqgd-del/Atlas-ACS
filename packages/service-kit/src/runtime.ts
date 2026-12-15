@@ -103,6 +103,7 @@ export async function createService<TShape extends z.ZodRawShape>(
   if (config.DATABASE_URL) {
     infrastructure.postgres = createPostgresConnector({
       url: config.DATABASE_URL,
+      ...(config.PLATFORM_DATABASE_URL ? { platformUrl: config.PLATFORM_DATABASE_URL } : {}),
       applicationName: connectionName,
       logger,
       ...(catalogue.dataStores.postgresSchema

@@ -112,7 +112,7 @@ Constraints are enforced in the database as well as in the API contract
 | `permission`                 | Permission catalogue                                    | copy of `@atlas/contracts`, written by the migration tool after every run; read-only for identity-service; a deferred trigger refuses changes that would leave a role invalid                                                              |
 | `user_account`               | ATLAS users                                             | `idp_subject` links to the IdP; status invited/active/disabled; no passwords; `is_synthetic` must be true and `email` on a reserved domain (Stage 1A constraints, ADR-033)                                                                 |
 | `platform_role_assignment`   | Platform roles                                          | composite FK guarantees only platform-scoped roles                                                                                                                                                                                         |
-| `tenant_role_assignment`     | Issuer memberships and roles                            | composite FK guarantees only tenant-scoped roles; `tenant_id` by value; RLS                                                                                                                                                                |
+| `tenant_role_assignment`     | Issuer memberships and roles                            | composite FK guarantees only tenant-scoped roles; `tenant_id` by value; `member_since` = start of the membership, kept when roles change (ADR-043); RLS                                                                                    |
 | `idp_event_cursor`, `outbox` | Failed sign-in ingestion position; transactional outbox |                                                                                                                                                                                                                                            |
 
 **audit** (owner audit-service)
@@ -160,10 +160,10 @@ identity exists in the realm file and that seeds contain no real-looking card nu
 - **Tenant scoping (rule for new tables).** Every new tenant-owned table carries `tenant_id uuid NOT
 NULL`, is indexed on it, is queried only with a tenant predicate supplied by the authenticated
   context (see [SECURITY_MODEL.md](../security/SECURITY_MODEL.md)), and is protected by row-level
-  security as above. **Stage 1A does not yet meet this rule everywhere.** `audit.audit_record.tenant_id`
-  is nullable (platform chain) by design. `issuer.outbox`, `identity.outbox` and
-  `identity.user_account` have no tenant column and no RLS (final review F-02, a Stage 1B entry
-  condition). The table-by-table state is in SECURITY_MODEL.md, "Row-level security coverage by
+  security as above. `audit.audit_record.tenant_id`
+  is nullable (platform chain) by design. The outboxes have a nullable `tenant_id` generated from the
+  event envelope, and `identity.user_account` is isolated through memberships; both have RLS (ADR-042).
+  How to add a table: [TENANT_ISOLATION_GUIDE.md](../security/TENANT_ISOLATION_GUIDE.md). The table-by-table state is in SECURITY_MODEL.md, "Row-level security coverage by
   table".
 - **BIN ranges** (Stage 1B) will be an `issuer.bin_range` table (tenant-scoped, RLS, non-overlapping
   ranges per scheme), holding **synthetic/test ranges only**.

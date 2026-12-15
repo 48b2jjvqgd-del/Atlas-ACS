@@ -142,6 +142,7 @@ beforeAll(async () => {
       LOG_LEVEL: 'silent',
       PORT: '0',
       DATABASE_URL: db.roleUrl('identity-service'),
+      PLATFORM_DATABASE_URL: db.platformRoleUrl('identity-service'),
       RABBITMQ_URL: infrastructure.rabbitmqUrl,
       OIDC_ISSUER_URL: TEST_ISSUER,
       SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',

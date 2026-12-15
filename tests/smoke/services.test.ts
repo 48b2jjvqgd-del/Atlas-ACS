@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest';
 const repositoryRoot = join(import.meta.dirname, '..', '..');
 const unreachableInfrastructure = {
   DATABASE_URL: 'postgres://atlas:smoke@127.0.0.1:1/atlas',
+  PLATFORM_DATABASE_URL: 'postgres://atlas_platform:smoke@127.0.0.1:1/atlas',
   VALKEY_URL: 'redis://:smoke@127.0.0.1:1/0',
   RABBITMQ_URL: 'amqp://atlas:smoke@127.0.0.1:1',
   // Identity provider and secrets (unreachable/dummy): services must still start.

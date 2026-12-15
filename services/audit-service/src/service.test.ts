@@ -12,6 +12,7 @@ const env = {
   PORT: '0',
   READINESS_CHECK_TIMEOUT_MS: '1500',
   DATABASE_URL: 'postgres://atlas:test@127.0.0.1:1/atlas',
+  PLATFORM_DATABASE_URL: 'postgres://atlas_platform:test@127.0.0.1:1/atlas',
   RABBITMQ_URL: 'amqp://atlas:test@127.0.0.1:1',
   OIDC_ISSUER_URL: TEST_ISSUER,
   SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',

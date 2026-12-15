@@ -11,12 +11,14 @@ import { uuidSchema, z } from '@atlas/schemas';
 import {
   accessDeniedEntry,
   defineService,
+  inAuthorisedScope,
+  inPlatformScope,
   inScope,
   readPackageVersion,
   scopeFor,
   subscribe,
-  systemScope,
   tenantScope,
+  type Queryable,
   type Subscription,
 } from '@atlas/service-kit';
 import { AtlasError } from '@atlas/shared';
@@ -60,8 +62,15 @@ export const definition = defineService({
           occurredAt: new Date().toISOString(),
         }),
       };
-      await inScope(context.infrastructure.postgres!.pool, systemScope, (client) =>
-        appendRecord(client, envelope),
+      // Appending to any chain needs platform-wide scope (audit_record_append), path P3.
+      await inPlatformScope(
+        context.infrastructure.postgres!.pool,
+        {
+          reason: 'audit.append',
+          correlationId: event.request.correlationId,
+          actor: 'audit-service',
+        },
+        (client) => appendRecord(client, envelope),
       );
     },
   },
@@ -82,7 +91,11 @@ export const definition = defineService({
         metrics: context.metrics,
         prefetch: 20,
         handler: async (event) => {
-          const stored = await inScope(pool, systemScope, (client) => appendRecord(client, event));
+          const stored = await inPlatformScope(
+            pool,
+            { reason: 'audit.append', correlationId: event.correlationid, actor: 'audit-service' },
+            (client) => appendRecord(client, event),
+          );
           if (!stored) logger.debug({ eventId: event.id }, 'duplicate audit event ignored');
         },
       })
@@ -118,8 +131,14 @@ export const definition = defineService({
       },
       async (request) => {
         const query = request.query as z.infer<typeof auditQuerySchema>;
-        const { records, nextBefore } = await inScope(pool, systemScope, (client) =>
-          queryRecords(client, query),
+        const { records, nextBefore } = await inPlatformScope(
+          pool,
+          {
+            reason: 'audit.platform-read',
+            correlationId: request.correlationId,
+            actor: request.principal!.userId,
+          },
+          (client) => queryRecords(client, query),
         );
         return { data: records, meta: { ...meta(request), nextBefore } };
       },
@@ -151,8 +170,15 @@ export const definition = defineService({
         const { eventId } = request.params as { eventId: string };
         if (!request.authz!.canAnywhere('audit.read')) await request.authorize('audit.read');
         // Row-level security limits the lookup to the issuers the caller may audit.
-        const record = await inScope(pool, scopeFor(request.authz!, 'audit.read'), (client) =>
-          findRecord(client, eventId),
+        const record = await inAuthorisedScope(
+          pool,
+          scopeFor(request.authz!, 'audit.read'),
+          {
+            reason: 'audit.platform-read',
+            correlationId: request.correlationId,
+            actor: request.principal!.userId,
+          },
+          (client) => findRecord(client, eventId),
         );
         if (!record) throw new AtlasError('NOT_FOUND');
         return { data: record, meta: meta(request) };
@@ -167,9 +193,22 @@ export const definition = defineService({
       },
       async (request) => {
         const { chain } = request.params as z.infer<typeof auditChainParamsSchema>;
-        const result = await inScope(pool, systemScope, (client) =>
-          verifyChain(client, chainOf(chain === 'platform' ? null : chain)),
-        );
+        // A tenant chain is verified in that tenant's scope; only the platform chain needs
+        // platform-wide scope (F-02, D-9).
+        const verify = (client: Queryable) =>
+          verifyChain(client, chainOf(chain === 'platform' ? null : chain));
+        const result =
+          chain === 'platform'
+            ? await inPlatformScope(
+                pool,
+                {
+                  reason: 'audit.platform-read',
+                  correlationId: request.correlationId,
+                  actor: request.principal!.userId,
+                },
+                verify,
+              )
+            : await inScope(pool, tenantScope(chain), verify);
         return {
           data: { chain, ...result, verifiedAt: new Date().toISOString() },
           meta: meta(request),

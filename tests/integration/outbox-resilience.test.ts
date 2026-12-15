@@ -7,14 +7,13 @@ import {
   enqueueEvent,
   EVENTS_EXCHANGE,
   EventPublisher,
-  inScope,
+  inPlatformScope,
   OutboxRelay,
   POISON_ATTEMPTS,
-  systemScope,
   type RabbitMqConnector,
 } from '@atlas/service-kit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createTestDatabase, type TestDatabase } from './database.js';
+import { createTestDatabase, platformFor, type TestDatabase } from './database.js';
 import { infrastructure } from './env.js';
 
 /**
@@ -95,6 +94,7 @@ describe('transactional outbox during a broker outage', () => {
   it('keeps, retries and then delivers every committed event exactly once, in order', async () => {
     const postgres = createPostgresConnector({
       url: db.roleUrl('issuer-service'),
+      platformUrl: db.platformRoleUrl('issuer-service'),
       applicationName: 'integration-outbox',
       logger,
       tenantContextSchema: 'issuer',
@@ -135,15 +135,19 @@ describe('transactional outbox during a broker outage', () => {
     for (let n = 0; n < 5; n += 1) {
       const e = envelope(n);
       ids.push(e.id);
-      await inScope(postgres.pool, systemScope, (client) => enqueueEvent(client, 'issuer', e));
+      await inPlatformScope(postgres.pool, platformFor('issuer'), (client) =>
+        enqueueEvent(client, 'issuer', e),
+      );
     }
     relay.start();
     cleanup.push(() => relay.stop());
 
     await eventually(async () => {
-      const row = await postgres.pool.query<{ attempts: number; last_error: string | null }>(
-        'SELECT attempts, last_error FROM issuer.outbox WHERE id = $1',
-        [ids[0]],
+      const row = await inPlatformScope(postgres.pool, platformFor('issuer'), (c) =>
+        c.query<{ attempts: number; last_error: string | null }>(
+          'SELECT attempts, last_error FROM issuer.outbox WHERE id = $1',
+          [ids[0]],
+        ),
       );
       return (row.rows[0]?.attempts ?? 0) >= 1 && row.rows[0]?.last_error !== null;
     });
@@ -156,9 +160,8 @@ describe('transactional outbox during a broker outage', () => {
     await relay.stop();
     expect(received).toEqual(ids);
     expect(await relay.pending()).toBe(0);
-    const unpublished = await postgres.pool.query(
-      'SELECT id FROM issuer.outbox WHERE id = ANY($1) AND published_at IS NULL',
-      [ids],
+    const unpublished = await inPlatformScope(postgres.pool, platformFor('issuer'), (c) =>
+      c.query('SELECT id FROM issuer.outbox WHERE id = ANY($1) AND published_at IS NULL', [ids]),
     );
     expect(unpublished.rowCount).toBe(0);
   }, 60_000);
@@ -166,6 +169,7 @@ describe('transactional outbox during a broker outage', () => {
   it('sets aside a row that keeps failing, so it cannot block the events behind it', async () => {
     const postgres = createPostgresConnector({
       url: db.roleUrl('issuer-service'),
+      platformUrl: db.platformRoleUrl('issuer-service'),
       applicationName: 'integration-outbox-poison',
       logger,
       tenantContextSchema: 'issuer',
@@ -188,7 +192,9 @@ describe('transactional outbox during a broker outage', () => {
       }
     }
     for (const e of [poison, ...healthy]) {
-      await inScope(postgres.pool, systemScope, (client) => enqueueEvent(client, 'issuer', e));
+      await inPlatformScope(postgres.pool, platformFor('issuer'), (client) =>
+        enqueueEvent(client, 'issuer', e),
+      );
     }
     const relay = new OutboxRelay({
       pool: postgres.pool,
@@ -202,9 +208,11 @@ describe('transactional outbox during a broker outage', () => {
     await eventually(() => delivered.length === 2);
     await relay.stop();
     expect(delivered).toEqual(healthy.map((e) => e.id));
-    const row = await postgres.pool.query<{ attempts: number; published_at: Date | null }>(
-      'SELECT attempts, published_at FROM issuer.outbox WHERE id = $1',
-      [poison.id],
+    const row = await inPlatformScope(postgres.pool, platformFor('issuer'), (c) =>
+      c.query<{ attempts: number; published_at: Date | null }>(
+        'SELECT attempts, published_at FROM issuer.outbox WHERE id = $1',
+        [poison.id],
+      ),
     );
     // Kept for retry and investigation, never dropped.
     expect(row.rows[0]).toMatchObject({ published_at: null });

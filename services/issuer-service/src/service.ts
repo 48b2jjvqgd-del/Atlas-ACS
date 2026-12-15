@@ -26,12 +26,15 @@ import {
   isUniqueViolation,
   OutboxRelay,
   readPackageVersion,
+  inAuthorisedScope,
+  inPlatformScope,
   scopeFor,
-  systemScope,
   tenantScope,
+  type AuditWriter,
 } from '@atlas/service-kit';
 import { AtlasError } from '@atlas/shared';
 import type { FastifyRequest } from 'fastify';
+import type pg from 'pg';
 import * as repo from './repository.js';
 
 /**
@@ -64,6 +67,73 @@ const actor = (request: FastifyRequest) => ({
   id: request.principal!.userId,
   displayName: request.principal!.displayName,
 });
+
+/**
+ * One cycle of the offboarding job (ADR-041, F-02). Only the scan for due issuer ids is
+ * cross-tenant (platform login, reason `offboarding.due-scan`). Each completion, with its audit
+ * record, runs in its own transaction in that issuer's tenant scope, so it cannot change another
+ * issuer, and one failure neither blocks nor rolls back the others. Completion re-checks the state
+ * under a row lock, so a retry, a second instance or a cancellation in between can never complete
+ * (or audit) an issuer twice. Users and memberships are not touched: they belong to
+ * identity-service, and a user who belongs to other issuers keeps those memberships.
+ */
+export async function completeDueOffboardings(options: {
+  pool: pg.Pool;
+  logger: {
+    info(details: object, message: string): void;
+    error(details: object, message: string): void;
+  };
+  limit?: number;
+  /** Audit writer; replaceable in tests to inject a failure. */
+  auditWriter?: Pick<AuditWriter, 'record'>;
+}): Promise<{ cycle: string; completed: string[]; failed: string[] }> {
+  const writer = options.auditWriter ?? audit;
+  const cycle = `offboarding-${randomUUID()}`;
+  const completed: string[] = [];
+  const failed: string[] = [];
+  let due: string[];
+  try {
+    due = await inPlatformScope(
+      options.pool,
+      { reason: 'offboarding.due-scan', correlationId: cycle, actor: 'issuer-service' },
+      (client) => repo.dueOffboardings(client, options.limit ?? 50),
+    );
+  } catch (error) {
+    options.logger.error({ error, cycle }, 'finding due offboardings failed; will retry');
+    return { cycle, completed, failed };
+  }
+  for (const tenantId of due) {
+    try {
+      const done = await inScope(options.pool, tenantScope(tenantId), async (client) => {
+        const result = await repo.completeOffboarding(client, tenantId);
+        if (!result) return false;
+        const { before, after } = result;
+        await writer.record(client, cycle, {
+          actor: { type: 'system', id: 'issuer-service' },
+          tenantId: after.id,
+          action: 'issuer.offboarded',
+          resource: { type: 'issuer', id: after.id, name: after.displayName },
+          outcome: 'success',
+          changes: [{ field: 'status', before: before.status, after: after.status }],
+          reason: 'Offboarding grace period ended',
+        });
+        return true;
+      });
+      // Reported only once the transaction has committed.
+      if (done) {
+        completed.push(tenantId);
+        options.logger.info({ tenantId, cycle }, 'offboarding completed');
+      }
+    } catch (error) {
+      failed.push(tenantId);
+      options.logger.error(
+        { error, tenantId, cycle },
+        'completing an offboarding failed; will retry',
+      );
+    }
+  }
+  return { cycle, completed, failed };
+}
 
 export const definition = defineService({
   name: 'issuer-service',
@@ -104,28 +174,8 @@ export const definition = defineService({
     context.onShutdown(() => relay.stop());
 
     // ---- Offboarding grace period (ADR-041): complete offboardings whose grace period has ended.
-    const completeDueOffboardings = async () => {
-      try {
-        await inScope(pool, systemScope, async (client) => {
-          for (const { before, after } of await repo.completeDueOffboardings(client, 50)) {
-            await audit.record(client, randomUUID(), {
-              actor: { type: 'system', id: 'issuer-service' },
-              tenantId: after.id,
-              action: 'issuer.offboarded',
-              resource: { type: 'issuer', id: after.id, name: after.displayName },
-              outcome: 'success',
-              changes: [{ field: 'status', before: before.status, after: after.status }],
-              reason: 'Offboarding grace period ended',
-            });
-            context.logger.info({ tenantId: after.id }, 'offboarding completed');
-          }
-        });
-      } catch (error) {
-        context.logger.error({ error }, 'completing due offboardings failed; will retry');
-      }
-    };
     const offboardingTimer = setInterval(
-      () => void completeDueOffboardings(),
+      () => void completeDueOffboardings({ pool, logger: context.logger }),
       context.config.OFFBOARDING_CHECK_INTERVAL_MS,
     );
     offboardingTimer.unref();
@@ -139,8 +189,15 @@ export const definition = defineService({
         const query = request.query as z.infer<typeof listTenantsQuerySchema>;
         // The caller sees exactly the issuers on which they hold issuer.read.
         const scope = scopeFor(request.authz!, 'issuer.read');
-        const { rows, total } = await inScope(pool, scope, (client) =>
-          repo.listTenants(client, query),
+        const { rows, total } = await inAuthorisedScope(
+          pool,
+          scope,
+          {
+            reason: 'issuer.platform-read',
+            correlationId: request.correlationId,
+            actor: request.principal!.userId,
+          },
+          (client) => repo.listTenants(client, query),
         );
         return {
           data: rows,
@@ -158,10 +215,13 @@ export const definition = defineService({
       async (request, reply): Promise<SuccessEnvelope<TenantSummary>> => {
         const body = request.body as z.infer<typeof createTenantBodySchema>;
         const settings = issuerSettingsSchema.parse(body.settings ?? {});
-        const tenant = await inScope(pool, systemScope, async (client) => {
+        // Created in the new issuer's own scope: no platform-wide scope is needed (F-02).
+        const id = randomUUID();
+        const tenant = await inScope(pool, tenantScope(id), async (client) => {
           let created: TenantSummary;
           try {
             created = await repo.insertTenant(client, {
+              id,
               slug: body.slug,
               displayName: body.displayName,
               internalReference: body.internalReference,
@@ -420,7 +480,8 @@ export const definition = defineService({
       },
       async (request): Promise<SuccessEnvelope<TenantSummary>> => {
         const { tenantId } = request.params as z.infer<typeof tenantParamsSchema>;
-        const tenant = await inScope(pool, systemScope, (client) =>
+        // The caller names exactly one issuer, so the read is scoped to it (F-02).
+        const tenant = await inScope(pool, tenantScope(tenantId), (client) =>
           repo.findTenant(client, tenantId),
         );
         if (!tenant) throw new AtlasError('NOT_FOUND');

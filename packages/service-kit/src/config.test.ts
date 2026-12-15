@@ -104,13 +104,16 @@ describe('loadServiceConfig', () => {
     it('reads connection URLs from *_FILE variables', () => {
       const file = join(directory, 'database-url');
       writeFileSync(file, 'postgres://atlas:pw@localhost:5432/atlas\n');
+      const platformFile = join(directory, 'platform-database-url');
+      writeFileSync(platformFile, 'postgres://atlas_p:pw2@localhost:5432/atlas\n');
       const config = loadServiceConfig(
         'issuer-service',
         ['postgres'],
         {},
-        { DATABASE_URL_FILE: file },
+        { DATABASE_URL_FILE: file, PLATFORM_DATABASE_URL_FILE: platformFile },
       );
       expect(config.DATABASE_URL).toBe('postgres://atlas:pw@localhost:5432/atlas');
+      expect(config.PLATFORM_DATABASE_URL).toBe('postgres://atlas_p:pw2@localhost:5432/atlas');
     });
 
     it('reports an unreadable secret file as a configuration error', () => {
@@ -123,6 +126,26 @@ describe('loadServiceConfig', () => {
         ),
       );
       expect(error.issues[0]?.key).toBe('DATABASE_URL');
+    });
+  });
+
+  describe('platform database login (D-9)', () => {
+    const url = 'postgres://atlas:pw@localhost:5432/atlas';
+    it('is required for a service the catalogue entitles to platform-wide scope', () => {
+      const error = configError(() =>
+        loadServiceConfig('issuer-service', ['postgres'], {}, { DATABASE_URL: url }),
+      );
+      expect(error.issues.map((issue) => issue.key)).toContain('PLATFORM_DATABASE_URL');
+    });
+
+    it('is never handed to a service the catalogue does not entitle', () => {
+      const config = loadServiceConfig(
+        'reporting-service',
+        ['postgres'],
+        {},
+        { DATABASE_URL: url, PLATFORM_DATABASE_URL: url },
+      );
+      expect(config.PLATFORM_DATABASE_URL).toBeUndefined();
     });
   });
 });

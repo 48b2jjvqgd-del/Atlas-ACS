@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   isPermission,
   permissionAllowsScope,
@@ -16,7 +17,9 @@ import type { Queryable } from '@atlas/service-kit';
 
 /**
  * identity schema access. Every function takes a client already inside a scoped transaction
- * (inScope), so row-level security applies to tenant memberships.
+ * (inScope), so row-level security applies: in a tenant context only users with a membership in a
+ * declared tenant are visible (user_account), only those tenants' memberships are visible, and
+ * platform role assignments, user changes and the IdP event cursor need platform-wide scope.
  */
 interface UserRow {
   id: string;
@@ -227,19 +230,41 @@ export async function findUserByEmail(
   return result.rows[0];
 }
 
+/**
+ * Declared cross-tenant lookup (F-02, D-9, D-15): the id of the account with exactly this email,
+ * wherever it belongs, through identity.user_directory_lookup(). Nothing else about the account is
+ * returned, and callers must not let the fact that it exists reach an issuer (see
+ * tenantUserView). Needs a declared tenant context, like every other query here.
+ */
+export async function lookupUserByEmail(
+  client: Queryable,
+  email: string,
+): Promise<string | undefined> {
+  const result = await client.query<{ id: string | null }>(
+    'SELECT identity.user_directory_lookup($1) AS id',
+    [email],
+  );
+  return result.rows[0]?.id ?? undefined;
+}
+
+/**
+ * Creates a user and returns its id. The row is not read back: in a tenant context a new user is
+ * visible only once it has a membership in one of the declared tenants (row-level security), and
+ * the database refuses to commit a user created in a tenant context without one.
+ */
 export async function insertUser(
   client: Queryable,
   user: { email: string; displayName: string; subject: string | null },
-): Promise<UserRow> {
+): Promise<string> {
   // Stage 1A: every user is synthetic — not configurable, and enforced by a database constraint
   // (user_account_stage_1a_synthetic_only). See ADR-033.
-  const result = await client.query<UserRow>(
-    `INSERT INTO identity.user_account AS u (email, display_name, idp_subject, status, is_synthetic)
-     VALUES ($1, $2, $3, 'invited', true)
-     RETURNING ${userColumns}`,
-    [user.email, user.displayName, user.subject],
+  const id = randomUUID();
+  await client.query(
+    `INSERT INTO identity.user_account (id, email, display_name, idp_subject, status, is_synthetic)
+     VALUES ($1, $2, $3, $4, 'invited', true)`,
+    [id, user.email, user.displayName, user.subject],
   );
-  return result.rows[0]!;
+  return id;
 }
 
 export async function setUserStatus(
@@ -298,21 +323,63 @@ export async function countActiveSuperAdmins(
   return Number(result.rows[0]?.count ?? 0);
 }
 
-export async function listTenantUsers(client: Queryable, tenantId: string): Promise<TenantUser[]> {
-  const result = await client.query<UserRow & { roles: string[]; tenant_id: string }>(
-    `SELECT ${userColumns}, a.tenant_id, array_agg(a.role_key ORDER BY a.role_key) AS roles
-       FROM identity.tenant_role_assignment a
-       JOIN identity.user_account u ON u.id = a.user_id
-      WHERE a.tenant_id = $1
-      GROUP BY u.id, a.tenant_id
-      ORDER BY u.display_name`,
-    [tenantId],
-  );
-  return result.rows.map((row) => ({
-    ...toUserSummary(row),
+interface TenantUserRow extends UserRow {
+  tenant_id: string;
+  roles: string[];
+  member_since: Date;
+}
+
+/**
+ * A member as one issuer sees them (D-15, ADR-043). Until the person signs in after joining this
+ * issuer, the issuer sees the email as the name, `invited` as the status, no last sign-in, and the
+ * start of the membership as `createdAt` — the same for a new account, an account that already
+ * exists with other issuers or the platform, and a disabled account. Nothing the account did
+ * before it joined, and no name another issuer gave it, is shown.
+ */
+export function tenantUserView(row: TenantUserRow): TenantUser {
+  const seenSinceJoining =
+    row.last_sign_in_at !== null && row.last_sign_in_at.getTime() >= row.member_since.getTime();
+  return {
+    id: row.id,
+    email: row.email,
+    displayName: seenSinceJoining ? row.display_name : row.email,
+    status: seenSinceJoining ? row.status : 'invited',
+    isSynthetic: row.is_synthetic,
+    lastSignInAt: seenSinceJoining ? row.last_sign_in_at!.toISOString() : null,
+    createdAt: row.member_since.toISOString(),
     tenantId: row.tenant_id,
     roles: row.roles,
-  }));
+  };
+}
+
+const tenantUserQuery = `
+  SELECT ${userColumns}, a.tenant_id, array_agg(a.role_key ORDER BY a.role_key) AS roles,
+         min(a.member_since) AS member_since
+    FROM identity.tenant_role_assignment a
+    JOIN identity.user_account u ON u.id = a.user_id
+   WHERE a.tenant_id = $1`;
+
+export async function listTenantUsers(client: Queryable, tenantId: string): Promise<TenantUser[]> {
+  const result = await client.query<TenantUserRow>(
+    `${tenantUserQuery} GROUP BY u.id, a.tenant_id`,
+    [tenantId],
+  );
+  return result.rows
+    .map(tenantUserView)
+    .sort((a, b) => a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id));
+}
+
+/** One member of one issuer, as that issuer sees them; undefined if not a member. */
+export async function findTenantUser(
+  client: Queryable,
+  tenantId: string,
+  userId: string,
+): Promise<TenantUser | undefined> {
+  const result = await client.query<TenantUserRow>(
+    `${tenantUserQuery} AND a.user_id = $2 GROUP BY u.id, a.tenant_id`,
+    [tenantId, userId],
+  );
+  return result.rows[0] ? tenantUserView(result.rows[0]) : undefined;
 }
 
 export async function tenantRolesOf(
@@ -334,15 +401,27 @@ export async function replaceTenantRoles(
   roles: readonly string[],
   grantedBy: string,
 ): Promise<void> {
-  await client.query(
-    'DELETE FROM identity.tenant_role_assignment WHERE user_id = $1 AND tenant_id = $2',
+  // Only the difference is written, so a role kept keeps when and by whom it was granted. New roles
+  // carry the start of the existing membership, even if every role is replaced (D-15: the issuer's
+  // view of a member is relative to it).
+  const membership = await client.query<{ member_since: string | null }>(
+    `SELECT min(member_since)::text AS member_since FROM identity.tenant_role_assignment
+      WHERE user_id = $1 AND tenant_id = $2`,
     [userId, tenantId],
   );
-  for (const role of roles) {
+  const memberSince = membership.rows[0]?.member_since ?? null;
+  await client.query(
+    `DELETE FROM identity.tenant_role_assignment
+      WHERE user_id = $1 AND tenant_id = $2 AND NOT (role_key = ANY ($3::text[]))`,
+    [userId, tenantId, [...roles]],
+  );
+  for (const role of new Set(roles)) {
     await client.query(
-      `INSERT INTO identity.tenant_role_assignment (user_id, tenant_id, role_key, granted_by)
-       VALUES ($1, $2, $3, $4)`,
-      [userId, tenantId, role, grantedBy],
+      `INSERT INTO identity.tenant_role_assignment
+         (user_id, tenant_id, role_key, granted_by, member_since)
+       VALUES ($1, $2, $3, $4, coalesce($5::timestamptz, now()))
+       ON CONFLICT (user_id, tenant_id, role_key) DO NOTHING`,
+      [userId, tenantId, role, grantedBy, memberSince],
     );
   }
 }

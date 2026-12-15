@@ -86,16 +86,20 @@ export async function findTenant(
   return result.rows[0] ? toTenant(result.rows[0]) : undefined;
 }
 
+/**
+ * Creates an issuer with the given id. The caller generates the id and runs this in the new
+ * tenant's own scope, so creating an issuer needs no platform-wide scope (F-02, D-9).
+ */
 export async function insertTenant(
   client: Queryable,
-  tenant: { slug: string; displayName: string; internalReference: string },
+  tenant: { id: string; slug: string; displayName: string; internalReference: string },
 ): Promise<TenantSummary> {
   // Stage 1A: every issuer is synthetic — not configurable, and enforced by a database constraint
   // (tenant_stage_1a_synthetic_only). See ADR-033.
   const result = await client.query<TenantRow>(
-    `INSERT INTO issuer.tenant (slug, display_name, internal_reference, status, is_synthetic)
-     VALUES ($1, $2, $3, 'onboarding', true) RETURNING ${columns}`,
-    [tenant.slug, tenant.displayName, tenant.internalReference],
+    `INSERT INTO issuer.tenant (id, slug, display_name, internal_reference, status, is_synthetic)
+     VALUES ($1, $2, $3, $4, 'onboarding', true) RETURNING ${columns}`,
+    [tenant.id, tenant.slug, tenant.displayName, tenant.internalReference],
   );
   return toTenant(result.rows[0]!);
 }
@@ -191,28 +195,43 @@ export async function cancelOffboarding(client: Queryable, id: string): Promise<
 }
 
 /**
- * Completes offboardings whose grace period has ended, at most `limit` per call. Rows another
- * instance is completing are skipped. Returns each issuer before and after.
+ * Ids of issuers whose offboarding grace period has ended (ADR-041). The only cross-tenant step of
+ * the offboarding job: it runs with platform-wide scope (reason `offboarding.due-scan`) and returns
+ * ids alone. Each completion then runs in that issuer's own scope (`completeOffboarding`).
  */
-export async function completeDueOffboardings(
-  client: Queryable,
-  limit: number,
-): Promise<{ before: TenantSummary; after: TenantSummary }[]> {
-  const due = await client.query<TenantRow>(
-    `SELECT ${columns} FROM issuer.tenant
+export async function dueOffboardings(client: Queryable, limit: number): Promise<string[]> {
+  const due = await client.query<{ id: string }>(
+    `SELECT id FROM issuer.tenant
       WHERE status = 'offboarding' AND offboard_at <= now()
-      ORDER BY offboard_at LIMIT $1 FOR UPDATE SKIP LOCKED`,
+      ORDER BY offboard_at, id LIMIT $1`,
     [limit],
   );
-  const completed: { before: TenantSummary; after: TenantSummary }[] = [];
-  for (const row of due.rows) {
-    const result = await client.query<TenantRow>(
-      `UPDATE issuer.tenant
-          SET status = 'offboarded', offboard_at = NULL, status_before_offboarding = NULL
-        WHERE id = $1 RETURNING ${columns}`,
-      [row.id],
-    );
-    completed.push({ before: toTenant(row), after: toTenant(result.rows[0]!) });
-  }
-  return completed;
+  return due.rows.map((row) => row.id);
+}
+
+/**
+ * Completes one issuer's offboarding if, and only if, it is still pending and due. Runs in that
+ * issuer's tenant scope, so it cannot touch another issuer. Idempotent: a retry, a second instance
+ * or a cancellation that won the race finds nothing to do and returns undefined. The row lock
+ * (SKIP LOCKED) keeps two instances from completing — and auditing — the same issuer twice.
+ */
+export async function completeOffboarding(
+  client: Queryable,
+  tenantId: string,
+): Promise<{ before: TenantSummary; after: TenantSummary } | undefined> {
+  const due = await client.query<TenantRow>(
+    `SELECT ${columns} FROM issuer.tenant
+      WHERE id = $1 AND status = 'offboarding' AND offboard_at <= now()
+      FOR UPDATE SKIP LOCKED`,
+    [tenantId],
+  );
+  const row = due.rows[0];
+  if (!row) return undefined;
+  const result = await client.query<TenantRow>(
+    `UPDATE issuer.tenant
+        SET status = 'offboarded', offboard_at = NULL, status_before_offboarding = NULL
+      WHERE id = $1 AND status = 'offboarding' RETURNING ${columns}`,
+    [row.id],
+  );
+  return { before: toTenant(row), after: toTenant(result.rows[0]!) };
 }

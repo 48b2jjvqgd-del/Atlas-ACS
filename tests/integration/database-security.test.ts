@@ -10,6 +10,7 @@ import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   createTestDatabase,
+  platformFor,
   scoped,
   servicePasswords,
   withClient,
@@ -61,6 +62,15 @@ const asIssuerService = <T>(work: (client: pg.Client) => Promise<T>) =>
   withClient(db.roleUrl('issuer-service'), work);
 const asIdentityService = <T>(work: (client: pg.Client) => Promise<T>) =>
   withClient(db.roleUrl('identity-service'), work);
+/** The platform logins (D-9): the only service logins that may declare platform-wide scope. */
+const asIssuerPlatform = <T>(work: (client: pg.Client) => Promise<T>) =>
+  withClient(db.platformRoleUrl('issuer-service'), work);
+const asIdentityPlatform = <T>(work: (client: pg.Client) => Promise<T>) =>
+  withClient(db.platformRoleUrl('identity-service'), work);
+const declarePlatform = (client: pg.Client, schema = 'issuer') => {
+  const { reason, correlationId } = platformFor(schema);
+  return client.query(`SELECT ${schema}.begin_platform_context($1, $2)`, [reason, correlationId]);
+};
 const tenantIds = (rows: { id: string }[]) => rows.map((r) => r.id).sort();
 
 // ============================================================================ credentials
@@ -82,7 +92,7 @@ describe('per-service database credentials (ADR-012)', () => {
           if (owner !== schema) {
             // Another service's tenant-context function is out of reach as well.
             await expect(
-              client.query(`SELECT ${owner}.begin_tenant_context('all', '{}')`),
+              client.query(`SELECT ${owner}.begin_tenant_context('tenant', '{}')`),
               `${service} → ${owner}.begin_tenant_context`,
             ).rejects.toThrow(/permission denied/);
           }
@@ -173,6 +183,8 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
         client.query<{ id: string }>('SELECT id FROM issuer.tenant'),
       );
       expect(tenantIds(rows.rows)).toEqual([TENANT_A]);
+    });
+    await asIssuerPlatform(async (client) => {
       const all = await scoped(client, 'issuer', 'all', [], () =>
         client.query('SELECT id FROM issuer.tenant'),
       );
@@ -225,7 +237,7 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
         scoped(client, 'issuer', 'tenant', [TENANT_A], () =>
           client.query("SELECT issuer.begin_tenant_context('all', '{}')"),
         ),
-      ).rejects.toThrow(/already set for this transaction/);
+      ).rejects.toThrow(/only through begin_platform_context/);
       await expect(
         scoped(client, 'issuer', 'tenant', [TENANT_A], () =>
           client.query(`SELECT issuer.begin_tenant_context('tenant', ARRAY[$1]::uuid[])`, [
@@ -240,16 +252,28 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
             `SELECT id FROM issuer.tenant WHERE issuer.begin_tenant_context('all', '{}') IS NULL`,
           ),
         ),
+      ).rejects.toThrow(/only through begin_platform_context/);
+    });
+    // Even the platform login cannot widen a tenant transaction it is already in (D-9).
+    await asIssuerPlatform(async (client) => {
+      await expect(
+        scoped(client, 'issuer', 'tenant', [TENANT_A], () => declarePlatform(client)),
+      ).rejects.toThrow(/already set for this transaction/);
+      await expect(
+        scoped(client, 'issuer', 'all', [], () => declarePlatform(client)),
       ).rejects.toThrow(/already set for this transaction/);
     });
   });
 
-  it('keeps every context table out of reach of its own service role', async () => {
-    const withContext = ['issuer', 'identity', 'audit'];
-    for (const { service, schema } of serviceRoles().filter((r) =>
-      withContext.includes(r.schema),
-    )) {
-      await withClient(db.roleUrl(service), async (client) => {
+  it('keeps every context table out of reach of its own service logins', async () => {
+    // Every service schema has the context store (F-02 G-6), and both logins are checked (D-9).
+    const logins = serviceRoles().flatMap(({ service, schema, platformRole }) => [
+      { service, schema, url: db.roleUrl(service) },
+      ...(platformRole ? [{ service, schema, url: db.platformRoleUrl(service) }] : []),
+    ]);
+    expect(logins.length).toBe(12);
+    for (const { service, schema, url } of logins) {
+      await withClient(url, async (client) => {
         for (const statement of [
           `SELECT * FROM ${schema}.tenant_context`,
           `INSERT INTO ${schema}.tenant_context VALUES (pg_backend_pid(), pg_current_xact_id(), 'all', '{}')`,
@@ -278,13 +302,17 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
         const inside = await client.query<{ id: string }>('SELECT id FROM issuer.tenant');
         expect(tenantIds(inside.rows)).toEqual([TENANT_A]);
         await expect(
-          client.query("SELECT issuer.begin_tenant_context('all', '{}')"),
+          client.query("SELECT issuer.begin_tenant_context('tenant', ARRAY[$1]::uuid[])", [
+            TENANT_B,
+          ]),
         ).rejects.toThrow(/already set for this transaction/);
         await client.query('ROLLBACK TO SAVEPOINT inner_work');
         const after = await client.query<{ id: string }>('SELECT id FROM issuer.tenant');
         expect(tenantIds(after.rows)).toEqual([TENANT_A]);
         await expect(
-          client.query("SELECT issuer.begin_tenant_context('all', '{}')"),
+          client.query("SELECT issuer.begin_tenant_context('tenant', ARRAY[$1]::uuid[])", [
+            TENANT_B,
+          ]),
         ).rejects.toThrow(/already set for this transaction/);
       });
       // A declaration made *inside* a savepoint is undone with it, which is why inScope() declares
@@ -310,8 +338,14 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
         client.query<{ id: string }>('SELECT id FROM issuer.tenant'),
       );
       expect(tenantIds(other.rows)).toEqual([TENANT_B]);
-      // A fresh transaction may declare platform-wide scope, exactly as a relay or a platform
-      // administrator's request legitimately does.
+      // D-9: the ordinary login can no longer declare platform-wide scope at all.
+      await expect(scoped(client, 'issuer', 'all', [], async () => 1)).rejects.toThrow(
+        /permission denied for function begin_platform_context/,
+      );
+    });
+    // Its platform login can, for a catalogued reason, exactly as the relay or a platform
+    // administrator's request legitimately does — and the declaration is recorded (D-9).
+    await asIssuerPlatform(async (client) => {
       const platform = await scoped(client, 'issuer', 'all', [], () =>
         client.query<{ id: string }>('SELECT id FROM issuer.tenant WHERE id = ANY($1)', [
           [TENANT_A, TENANT_B],
@@ -319,7 +353,7 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
       );
       expect(tenantIds(platform.rows)).toEqual([TENANT_A, TENANT_B].sort());
     });
-    await withClient(db.roleUrl('audit-service'), async (client) => {
+    await withClient(db.platformRoleUrl('audit-service'), async (client) => {
       const platformRows = await scoped(client, 'audit', 'all', [], () =>
         client.query('SELECT id FROM audit.audit_record WHERE tenant_id IS NULL'),
       );
@@ -330,8 +364,9 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
   it('rejects malformed declarations', async () => {
     await asIssuerService(async (client) => {
       for (const [scope, tenants, message] of [
-        ['everything', [], /must be all or tenant/],
-        ['all', [TENANT_A], /takes no tenant list/],
+        ['everything', [], /scope must be tenant/],
+        ['all', [], /only through begin_platform_context/],
+        ['all', [TENANT_A], /only through begin_platform_context/],
         ['tenant', null, /tenant list without nulls/],
       ] as const) {
         await client.query('BEGIN');
@@ -344,14 +379,14 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
   });
 
   it('never outlives its transaction on a reused connection (pooling safety)', async () => {
-    await asIssuerService(async (client) => {
+    await asIssuerPlatform(async (client) => {
       // Declared outside a transaction block: applies to that statement's implicit transaction only.
-      await client.query("SELECT issuer.begin_tenant_context('all', '{}')");
+      await declarePlatform(client);
       expect((await client.query('SELECT id FROM issuer.tenant')).rowCount).toBe(0);
 
       for (const end of ['COMMIT', 'ROLLBACK']) {
         await client.query('BEGIN');
-        await client.query("SELECT issuer.begin_tenant_context('all', '{}')");
+        await declarePlatform(client);
         expect((await client.query('SELECT id FROM issuer.tenant')).rowCount).toBeGreaterThan(0);
         await client.query(end);
         const next = await scoped(client, 'issuer', null, [], () =>
@@ -487,11 +522,15 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
       expect((await connector.pool.query('SELECT id FROM issuer.tenant')).rowCount).toBe(0);
       // A failing unit of work rolls back and leaves no context behind either.
       await expect(
-        inScope(connector.pool, { kind: 'all' }, async (c) => {
+        inScope(connector.pool, { kind: 'tenant', tenantIds: [TENANT_B] }, async (c) => {
           await c.query('SELECT 1');
           throw new Error('boom');
         }),
       ).rejects.toThrow('boom');
+      // inScope refuses platform-wide scope outright (D-9): it needs inPlatformScope.
+      await expect(inScope(connector.pool, { kind: 'all' }, async () => 1)).rejects.toThrow(
+        /tenant scope only/,
+      );
       expect((await connector.pool.query('SELECT id FROM issuer.tenant')).rowCount).toBe(0);
       // A tenant id that is not a UUID never reaches the database.
       await expect(
@@ -607,7 +646,7 @@ describe('permission scopes and system roles enforced by the database (Finding 3
   });
 
   it('assigns platform roles only platform-wide and tenant roles only within a tenant', async () => {
-    await asIdentityService(async (client) => {
+    await asIdentityPlatform(async (client) => {
       await expect(
         scoped(client, 'identity', 'all', [], () =>
           client.query(
@@ -618,10 +657,12 @@ describe('permission scopes and system roles enforced by the database (Finding 3
         ),
       ).rejects.toThrow(/foreign key/);
       await expect(
-        client.query(
-          `INSERT INTO identity.platform_role_assignment (user_id, role_key, granted_by)
-           VALUES ($1, 'issuer-administrator', 'attacker')`,
-          [USER],
+        scoped(client, 'identity', 'all', [], () =>
+          client.query(
+            `INSERT INTO identity.platform_role_assignment (user_id, role_key, granted_by)
+             VALUES ($1, 'issuer-administrator', 'attacker')`,
+            [USER],
+          ),
         ),
       ).rejects.toThrow(/foreign key/);
     });
@@ -670,7 +711,7 @@ describe('permission scopes and system roles enforced by the database (Finding 3
 
 describe('Stage 1A synthetic-only records (Finding 2)', () => {
   it('refuses a non-synthetic issuer from any role, by insert or update', async () => {
-    for (const url of [db.roleUrl('issuer-service'), db.migratorUrl]) {
+    for (const url of [db.platformRoleUrl('issuer-service'), db.migratorUrl]) {
       await withClient(url, async (client) => {
         await expect(
           scoped(client, 'issuer', 'all', [], () =>
@@ -698,7 +739,7 @@ describe('Stage 1A synthetic-only records (Finding 2)', () => {
   });
 
   it('refuses issuer support contacts on routable email domains', async () => {
-    await asIssuerService(async (client) => {
+    await asIssuerPlatform(async (client) => {
       await expect(
         scoped(client, 'issuer', 'all', [], () =>
           client.query(
@@ -712,20 +753,24 @@ describe('Stage 1A synthetic-only records (Finding 2)', () => {
   });
 
   it('refuses non-synthetic users and real email domains from any role', async () => {
-    for (const url of [db.roleUrl('identity-service'), db.migratorUrl]) {
+    // Platform-wide scope, so that row-level security (F-02) lets the statements reach the
+    // constraints under test.
+    for (const url of [db.platformRoleUrl('identity-service'), db.migratorUrl]) {
       await withClient(url, async (client) => {
+        const platformWide = (sql: string, values: unknown[] = []) =>
+          scoped(client, 'identity', 'all', [], () => client.query(sql, values));
         await expect(
-          client.query(
+          platformWide(
             `INSERT INTO identity.user_account (email, display_name, is_synthetic) VALUES ('real.person@gmail.com', 'Real', true)`,
           ),
         ).rejects.toThrow(/user_account_stage_1a_synthetic_email/);
         await expect(
-          client.query(
+          platformWide(
             `INSERT INTO identity.user_account (email, display_name, is_synthetic) VALUES ('x@atlas.test', 'X', false)`,
           ),
         ).rejects.toThrow(/user_account_stage_1a_synthetic_only/);
         await expect(
-          client.query(
+          platformWide(
             "UPDATE identity.user_account SET email = 'member@bank.co.uk' WHERE id = $1",
             [USER],
           ),
@@ -746,20 +791,21 @@ describe('Stage 1A synthetic-only records (Finding 2)', () => {
 // ============================================================================ audit store
 
 describe('append-only audit store', () => {
-  it('gives audit-service no UPDATE or DELETE privilege', async () => {
-    await withClient(db.roleUrl('audit-service'), async (client) => {
-      await expect(
-        scoped(client, 'audit', 'all', [], () =>
-          client.query("UPDATE audit.audit_record SET action = 'tampered'"),
-        ),
-      ).rejects.toThrow(/permission denied/);
-      await expect(
-        scoped(client, 'audit', 'all', [], () => client.query('DELETE FROM audit.audit_record')),
-      ).rejects.toThrow(/permission denied/);
-      await expect(client.query('TRUNCATE audit.audit_record')).rejects.toThrow(
-        /permission denied/,
-      );
-    });
+  it('gives audit-service no UPDATE or DELETE privilege, on either login', async () => {
+    for (const url of [db.roleUrl('audit-service'), db.platformRoleUrl('audit-service')])
+      await withClient(url, async (client) => {
+        await expect(
+          scoped(client, 'audit', 'all', [], () =>
+            client.query("UPDATE audit.audit_record SET action = 'tampered'"),
+          ),
+        ).rejects.toThrow(/permission denied/);
+        await expect(
+          scoped(client, 'audit', 'all', [], () => client.query('DELETE FROM audit.audit_record')),
+        ).rejects.toThrow(/permission denied/);
+        await expect(client.query('TRUNCATE audit.audit_record')).rejects.toThrow(
+          /permission denied/,
+        );
+      });
   });
 
   it('rejects UPDATE, DELETE and TRUNCATE even for the table owner', async () => {
@@ -787,7 +833,7 @@ describe('append-only audit store', () => {
 
 describe('transactional outbox', () => {
   it('keeps an audit event only if the change it describes commits', async () => {
-    await asIssuerService(async (client) => {
+    await asIssuerPlatform(async (client) => {
       const committedId = randomUUID();
       const rolledBackId = randomUUID();
       for (const [id, commit] of [
@@ -795,7 +841,7 @@ describe('transactional outbox', () => {
         [rolledBackId, false],
       ] as const) {
         await client.query('BEGIN');
-        await client.query("SELECT issuer.begin_tenant_context('all', '{}')");
+        await declarePlatform(client);
         await client.query("UPDATE issuer.tenant SET display_name = 'Changed' WHERE id = $1", [
           TENANT_A,
         ]);
@@ -805,9 +851,12 @@ describe('transactional outbox', () => {
         );
         await client.query(commit ? 'COMMIT' : 'ROLLBACK');
       }
-      const rows = await client.query('SELECT id FROM issuer.outbox WHERE id = ANY($1)', [
-        [committedId, rolledBackId],
-      ]);
+      // Reading the outbox is a platform-wide operation (F-02): declare it.
+      const rows = await scoped(client, 'issuer', 'all', [], () =>
+        client.query('SELECT id FROM issuer.outbox WHERE id = ANY($1)', [
+          [committedId, rolledBackId],
+        ]),
+      );
       expect(rows.rows.map((r) => r.id)).toEqual([committedId]);
     });
   });

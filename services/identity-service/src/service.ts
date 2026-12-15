@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   createRoleBodySchema,
   inviteUserBodySchema,
@@ -24,12 +25,15 @@ import {
   defineService,
   diffFields,
   EventPublisher,
+  inPlatformScope,
   inScope,
   isUniqueViolation,
   OutboxRelay,
   readPackageVersion,
-  systemScope,
+  referenceDataScope,
   tenantScope,
+  type PlatformDeclaration,
+  type PlatformReason,
   type PrincipalResolver,
 } from '@atlas/service-kit';
 import { AtlasError } from '@atlas/shared';
@@ -51,6 +55,43 @@ const meta = (request: FastifyRequest) => ({
   apiVersion: 'v1',
 });
 
+/**
+ * Runs `work` and settles no sooner than `minimumMs` after it started, with its result or its
+ * error (D-15: outcome-independent timing for issuer invitations).
+ */
+async function withMinimumDuration<T>(minimumMs: number, work: () => Promise<T>): Promise<T> {
+  const started = performance.now();
+  const settle = async () => {
+    const remaining = minimumMs - (performance.now() - started);
+    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+  };
+  try {
+    const result = await work();
+    await settle();
+    return result;
+  } catch (error) {
+    await settle();
+    throw error;
+  }
+}
+
+/** The calling service, or the signed-in user, for the platform access log (D-9). */
+const callerOf = (request: FastifyRequest) =>
+  request.principal?.userId ?? request.caller ?? 'anonymous';
+
+/**
+ * Platform-wide scope for a request (D-9): its correlation id, its caller, and a catalogued
+ * reason, by default platform administration by a platform administrator.
+ */
+const platform = (
+  request: FastifyRequest,
+  reason: PlatformReason = 'identity.platform-administration',
+): PlatformDeclaration => ({
+  reason,
+  correlationId: request.correlationId,
+  actor: callerOf(request),
+});
+
 const audit = createAuditWriter({ service: 'identity-service', schema: 'identity' });
 
 export interface IdentityServiceDependencies {
@@ -64,6 +105,12 @@ const configShape = {
   /** How often to ingest failed sign-ins from the provider; 0 disables. */
   IDP_EVENT_POLL_INTERVAL_MS: z.coerce.number().int().min(0).default(30_000),
   OUTBOX_RELAY_INTERVAL_MS: positiveIntSchema.default(250),
+  /**
+   * D-15: an issuer invitation answers no sooner than this after the request arrived, whatever the
+   * outcome, so that the identity-provider round trip made only for a new account does not reveal
+   * whether the email already had one. Must exceed the provider's usual latency to be effective.
+   */
+  INVITATION_MIN_RESPONSE_MS: z.coerce.number().int().min(0).max(10_000).default(1500),
 };
 
 function localPrincipals(context: {
@@ -72,7 +119,11 @@ function localPrincipals(context: {
   return {
     async resolve(subject) {
       const pool = context.infrastructure.postgres!.pool;
-      return inScope(pool, systemScope, (client) => repo.resolvePrincipal(client, subject));
+      return inPlatformScope(
+        pool,
+        { reason: 'principal.resolve', correlationId: randomUUID(), actor: 'identity-service' },
+        (client) => repo.resolvePrincipal(client, subject),
+      );
     },
   };
 }
@@ -254,8 +305,14 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         },
         async (request, reply): Promise<SuccessEnvelope<Principal>> => {
           const { subject } = request.params as z.infer<typeof subjectParamsSchema>;
-          const principal = await inScope(pool, systemScope, (client) =>
-            repo.resolvePrincipal(client, subject),
+          const principal = await inPlatformScope(
+            pool,
+            {
+              reason: 'principal.resolve',
+              correlationId: request.correlationId,
+              actor: callerOf(request),
+            },
+            (client) => repo.resolvePrincipal(client, subject),
           );
           if (!principal) {
             reply.status(404);
@@ -273,10 +330,14 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         },
         async (request): Promise<SuccessEnvelope<Principal>> => {
           const { subject } = request.params as z.infer<typeof subjectParamsSchema>;
-          const principal = await inScope(pool, systemScope, async (client) => {
-            await repo.recordSignIn(client, subject);
-            return repo.resolvePrincipal(client, subject);
-          });
+          const principal = await inPlatformScope(
+            pool,
+            platform(request, 'principal.resolve'),
+            async (client) => {
+              await repo.recordSignIn(client, subject);
+              return repo.resolvePrincipal(client, subject);
+            },
+          );
           if (!principal)
             throw new AtlasError('NOT_FOUND', { detail: 'No ATLAS account for this subject' });
           return { data: principal, meta: meta(request) };
@@ -305,7 +366,8 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
 
       // ---------------------------------------------------------- roles
       app.get('/v1/identity/roles', { config: { access: { kind: 'user' } } }, async (request) => ({
-        data: await inScope(pool, systemScope, (client) => repo.listRoles(client)),
+        // Roles are shared reference data (role_read is USING (true)): no tenant, no platform scope.
+        data: await inScope(pool, referenceDataScope, (client) => repo.listRoles(client)),
         meta: meta(request),
       }));
 
@@ -325,7 +387,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
           }
           const permissions = [...new Set(body.permissions)].sort();
           await assertWithinCeiling(request, permissions, 'Defining this role');
-          const role = await inScope(pool, systemScope, async (client) => {
+          const role = await inPlatformScope(pool, platform(request), async (client) => {
             try {
               await repo.insertRole(client, { ...body, permissions });
             } catch (error) {
@@ -363,7 +425,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         async (request) => {
           const { roleKey } = request.params as z.infer<typeof roleParamsSchema>;
           const body = request.body as z.infer<typeof updateRoleBodySchema>;
-          const role = await inScope(pool, systemScope, async (client) => {
+          const role = await inPlatformScope(pool, platform(request), async (client) => {
             const existing = await repo.findRole(client, roleKey);
             if (!existing) throw new AtlasError('NOT_FOUND');
             if (existing.isSystem)
@@ -425,7 +487,9 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         '/v1/identity/platform-users',
         { config: { access: { kind: 'user', permission: 'platform.users.read' } } },
         async (request) => ({
-          data: await inScope(pool, systemScope, (client) => repo.listPlatformUsers(client)),
+          data: await inPlatformScope(pool, platform(request), (client) =>
+            repo.listPlatformUsers(client),
+          ),
           meta: meta(request),
         }),
       );
@@ -439,7 +503,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         async (request, reply) => {
           const body = request.body as z.infer<typeof inviteUserBodySchema>;
           let endSessionsOf: string | null = null;
-          const user = await inScope(pool, systemScope, async (client) => {
+          const user = await inPlatformScope(pool, platform(request), async (client) => {
             await assertRolesHaveScope(client, body.roles, 'platform');
             await assertWithinCeiling(
               request,
@@ -457,7 +521,8 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
                 'Changing this user',
               );
             }
-            const { row, invited } = await ensureLocalUser(client, body, true);
+            const { id, created: invited } = await ensureLocalUser(client, body, true);
+            const row = await readUser(client, id);
             const before = await repo.platformRolesOf(client, row.id);
             const roles = [...new Set([...before, ...body.roles])].sort();
             await repo.replacePlatformRoles(client, row.id, roles, actorId(request));
@@ -510,7 +575,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
             throw new AtlasError('CONFLICT', { detail: 'You cannot change your own roles' });
           }
           let endSessionsOf: string | null = null;
-          const result = await inScope(pool, systemScope, async (client) => {
+          const result = await inPlatformScope(pool, platform(request), async (client) => {
             const user = await repo.findUser(client, userId);
             if (!user) throw new AtlasError('NOT_FOUND');
             await assertRolesHaveScope(client, roles, 'platform');
@@ -571,46 +636,61 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
               detail: 'You cannot change your own account status',
             });
           }
-          const user = await inScope(pool, systemScope, async (client) => {
-            const user = await repo.findUser(client, userId);
-            if (!user) throw new AtlasError('NOT_FOUND');
-            // Platform users are managed by platform user administrators; issuer users by those
-            // who manage users in *every* issuer the user belongs to.
-            const platformRoles = await repo.platformRolesOf(client, userId);
-            const tenants = await repo.tenantsOf(client, userId);
-            if (platformRoles.length > 0 || tenants.length === 0) {
-              await request.authorize('platform.users.manage');
-              await assertWithinCeiling(
-                request,
-                await permissionsOfRoles(client, platformRoles),
-                'Changing this user',
-              );
-              if (body.status === 'disabled' && platformRoles.includes('platform-super-admin')) {
-                if ((await repo.countActiveSuperAdmins(client, userId)) === 0) {
-                  throw new AtlasError('CONFLICT', {
-                    detail: 'At least one active Platform Super Admin must remain',
-                  });
+          // Authorising this needs the user's memberships in every issuer, so it is a declared
+          // platform-wide operation (reason identity.account-status), whoever the caller is.
+          const user = await inPlatformScope(
+            pool,
+            platform(request, 'identity.account-status'),
+            async (client) => {
+              const user = await repo.findUser(client, userId);
+              if (!user) throw new AtlasError('NOT_FOUND');
+              // Platform users are managed by platform user administrators; issuer users by those
+              // who manage users in *every* issuer the user belongs to.
+              const platformRoles = await repo.platformRolesOf(client, userId);
+              const tenants = await repo.tenantsOf(client, userId);
+              // D-15: a caller who could manage this account in no context at all is told the same
+              // as for an id that does not exist, so ids of other issuers' users and of platform
+              // users cannot be confirmed.
+              const manageable = request.authz!.tenantIds('issuer.users.manage');
+              const reachable =
+                request.authz!.can('platform.users.manage') ||
+                (platformRoles.length === 0 &&
+                  tenants.some((tenant) => manageable === 'all' || manageable.includes(tenant)));
+              if (!reachable) throw new AtlasError('NOT_FOUND');
+              if (platformRoles.length > 0 || tenants.length === 0) {
+                await request.authorize('platform.users.manage');
+                await assertWithinCeiling(
+                  request,
+                  await permissionsOfRoles(client, platformRoles),
+                  'Changing this user',
+                );
+                if (body.status === 'disabled' && platformRoles.includes('platform-super-admin')) {
+                  if ((await repo.countActiveSuperAdmins(client, userId)) === 0) {
+                    throw new AtlasError('CONFLICT', {
+                      detail: 'At least one active Platform Super Admin must remain',
+                    });
+                  }
                 }
+              } else {
+                for (const tenantId of tenants)
+                  await request.authorize('issuer.users.manage', tenantId);
               }
-            } else {
-              for (const tenantId of tenants)
-                await request.authorize('issuer.users.manage', tenantId);
-            }
-            await repo.setUserStatus(client, userId, body.status);
-            await audit.record(client, request.correlationId, {
-              actor: {
-                type: 'user',
-                id: actorId(request),
-                displayName: request.principal!.displayName,
-              },
-              action: body.status === 'disabled' ? 'user.disabled' : 'user.enabled',
-              resource: { type: 'user', id: userId, name: user.email },
-              outcome: 'success',
-              changes: [{ field: 'status', before: user.status, after: body.status }],
-              reason: body.reason,
-            });
-            return user;
-          });
+              await repo.setUserStatus(client, userId, body.status);
+              await audit.record(client, request.correlationId, {
+                actor: {
+                  type: 'user',
+                  id: actorId(request),
+                  displayName: request.principal!.displayName,
+                },
+                action: body.status === 'disabled' ? 'user.disabled' : 'user.enabled',
+                resource: { type: 'user', id: userId, name: user.email },
+                outcome: 'success',
+                changes: [{ field: 'status', before: user.status, after: body.status }],
+                reason: body.reason,
+              });
+              return user;
+            },
+          );
           // The identity provider is updated after commit: a disabled ATLAS account already has no
           // permissions, so a provider failure cannot leave access open.
           if (idp && user.idp_subject) {
@@ -656,52 +736,75 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         async (request, reply) => {
           const { tenantId } = request.params as z.infer<typeof tenantParamsSchema>;
           const body = request.body as z.infer<typeof inviteUserBodySchema>;
-          await assertTenantAcceptsUsers(tenantId, request.correlationId);
-          const user = await inScope(pool, tenantScope(tenantId), async (client) => {
-            await assertRolesHaveScope(client, body.roles, 'tenant');
-            const existing = await repo.findUserByEmail(client, body.email);
-            if (existing?.id === actorId(request)) {
-              await denyEscalation(
-                request,
-                'self-change',
-                'You cannot change your own roles',
-                tenantId,
+          // D-15 (ADR-043): the response, its status, the audit record and the time taken are the
+          // same whether the email is new, already has an account with another issuer or the
+          // platform, or belongs to a disabled account. Only platform operators can tell them
+          // apart (platform views, and the log line below).
+          return withMinimumDuration(config.INVITATION_MIN_RESPONSE_MS, async () => {
+            await assertTenantAcceptsUsers(tenantId, request.correlationId);
+            const { user, existingAccount } = await inScope(
+              pool,
+              tenantScope(tenantId),
+              async (client) => {
+                await assertRolesHaveScope(client, body.roles, 'tenant');
+                // A user of another issuer is not visible in this tenant context (F-02); the
+                // declared lookup gives only an id, which never reaches the response (D-15).
+                const existing = await repo.lookupUserByEmail(client, body.email);
+                if (existing === actorId(request)) {
+                  await denyEscalation(
+                    request,
+                    'self-change',
+                    'You cannot change your own roles',
+                    tenantId,
+                  );
+                }
+                const { id, created } = await ensureLocalUser(client, body, false);
+                const before = await repo.tenantRolesOf(client, id, tenantId);
+                const roles = [...new Set([...before, ...body.roles])].sort();
+                await repo.replaceTenantRoles(client, id, tenantId, roles, actorId(request));
+                // Visible in this tenant context only now that it has a membership here.
+                const member = await repo.findTenantUser(client, tenantId, id);
+                if (!member) throw new Error('an invited user must be visible to its issuer');
+                const actor = {
+                  type: 'user' as const,
+                  id: actorId(request),
+                  displayName: request.principal!.displayName,
+                };
+                // Recorded whenever the person joins this issuer, new account or not (D-15).
+                if (before.length === 0) {
+                  await audit.record(client, request.correlationId, {
+                    actor,
+                    tenantId,
+                    action: 'user.invited',
+                    resource: { type: 'user', id, name: body.email },
+                    outcome: 'success',
+                    changes: [{ field: 'email', before: null, after: body.email }],
+                    metadata: { userType: 'issuer' },
+                  });
+                }
+                await audit.record(client, request.correlationId, {
+                  actor,
+                  tenantId,
+                  action: 'user.tenant-roles.changed',
+                  resource: { type: 'user', id, name: body.email },
+                  outcome: 'success',
+                  changes: [
+                    { field: 'roles', before: before.join(' ') || null, after: roles.join(' ') },
+                  ],
+                });
+                return { user: member, existingAccount: !created };
+              },
+            );
+            if (existingAccount) {
+              // Operator diagnostics only; never part of the response (ids, no email).
+              logger.info(
+                { userId: user.id, tenantId, correlationId: request.correlationId },
+                'issuer invitation added an existing account',
               );
             }
-            const { row, invited } = await ensureLocalUser(client, body, false);
-            const before = await repo.tenantRolesOf(client, row.id, tenantId);
-            const roles = [...new Set([...before, ...body.roles])].sort();
-            await repo.replaceTenantRoles(client, row.id, tenantId, roles, actorId(request));
-            const actor = {
-              type: 'user' as const,
-              id: actorId(request),
-              displayName: request.principal!.displayName,
-            };
-            if (invited) {
-              await audit.record(client, request.correlationId, {
-                actor,
-                tenantId,
-                action: 'user.invited',
-                resource: { type: 'user', id: row.id, name: row.email },
-                outcome: 'success',
-                changes: [{ field: 'email', before: null, after: row.email }],
-                metadata: { userType: 'issuer' },
-              });
-            }
-            await audit.record(client, request.correlationId, {
-              actor,
-              tenantId,
-              action: 'user.tenant-roles.changed',
-              resource: { type: 'user', id: row.id, name: row.email },
-              outcome: 'success',
-              changes: [
-                { field: 'roles', before: before.join(' ') || null, after: roles.join(' ') },
-              ],
-            });
-            return { ...repo.toUserSummary(row), tenantId, roles };
+            reply.status(201);
+            return { data: user, meta: meta(request) };
           });
-          reply.status(201);
-          return { data: user, meta: meta(request) };
         },
       );
 
@@ -743,7 +846,9 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
               outcome: 'success',
               changes: [{ field: 'roles', before: before.join(' '), after: after.join(' ') }],
             });
-            return { ...repo.toUserSummary(user), tenantId, roles: after };
+            // As this issuer sees the member (D-15).
+            const member = await repo.findTenantUser(client, tenantId, userId);
+            return member!;
           });
           return { data: result, meta: meta(request) };
         },
@@ -807,14 +912,17 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         body: z.infer<typeof inviteUserBodySchema>,
         platform: boolean,
       ) {
-        const existing = await repo.findUserByEmail(client, body.email);
+        const existing = await repo.lookupUserByEmail(client, body.email);
         if (existing) {
-          if (existing.status === 'disabled') {
+          // Only platform administrators, who see every account, are told that it is disabled.
+          // An issuer's invitation still adds the membership, and the account stays disabled
+          // until a platform administrator enables it (D-15).
+          if (platform && (await repo.findUser(client, existing))?.status === 'disabled') {
             throw new AtlasError('CONFLICT', {
               detail: 'This account is disabled; enable it first',
             });
           }
-          return { row: existing, invited: false };
+          return { id: existing, created: false };
         }
         let subject: string | null = null;
         if (idp) {
@@ -824,16 +932,23 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
             requireMfa: platform,
           });
         }
-        const row = await repo.insertUser(client, {
+        const id = await repo.insertUser(client, {
           email: body.email,
           displayName: body.displayName,
           subject,
         });
         if (idp && subject) {
           const sent = await idp.sendInvitation(subject, platform);
-          if (!sent) logger.warn({ userId: row.id }, 'invitation email could not be sent');
+          if (!sent) logger.warn({ userId: id }, 'invitation email could not be sent');
         }
-        return { row, invited: true };
+        return { id, created: true };
+      }
+
+      /** A user the current scope can see; a user just created or joined must be visible. */
+      async function readUser(client: PoolClient, id: string) {
+        const row = await repo.findUser(client, id);
+        if (!row) throw new Error('user is not visible in the current tenant context');
+        return row;
       }
 
       /** The issuer must exist and not be offboarded (asked of its owner, issuer-service). */

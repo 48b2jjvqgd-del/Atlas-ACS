@@ -183,6 +183,13 @@ pnpm db:rollback --owner issuer --count 2
 Adding a migration: create `database/migrations/<schema>/<UTC yyyymmddhhmmss>_<kebab-name>.sql` with
 `-- Up Migration` and `-- Down Migration` sections. The schema must belong to a service in the catalogue.
 See [DATA_MODEL.md](architecture/DATA_MODEL.md#managing-database-changes).
+A table that holds issuer data needs row-level security and a catalogue entry:
+[TENANT_ISOLATION_GUIDE.md](security/TENANT_ISOLATION_GUIDE.md).
+
+**Upgrading an existing local stack to the F-02 change (ADR-042).** issuer-, identity- and audit-service now
+need a second database login. Run `pnpm setup:env` (it adds the missing keys and keeps the rest), then
+`pnpm stack:up`, whose `migrate` job creates the logins and applies the migrations. On the host, use
+`pnpm db:provision && pnpm db:migrate` before starting the services.
 
 ## Adding a service
 

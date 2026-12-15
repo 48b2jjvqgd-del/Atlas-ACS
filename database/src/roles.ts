@@ -10,6 +10,11 @@ import { MIGRATIONS_TABLE } from './constants.js';
  *   atlas_<service>         one login role per schema-owning service: USAGE on its own schema and
  *                           DML on its own tables only. No DDL, no other schema, nothing in public.
  *   atlas_audit_service     as above but append-only: SELECT and INSERT, never UPDATE or DELETE.
+ *   atlas_<service>_platform  (D-9, ADR-042) a second login for a service that needs platform-wide
+ *                           row-level-security scope: the same table privileges as atlas_<service>,
+ *                           plus EXECUTE on <schema>.begin_platform_context(), which the ordinary
+ *                           login does not have. Only the services in `platformScopeServices` get
+ *                           one. Neither login is a member of any role, so neither can SET ROLE.
  *
  * Role names and grants derive from the service catalogue, so migrations never mention roles or
  * passwords and a company DBA can map them onto their own role scheme.
@@ -24,20 +29,44 @@ export type PrivilegeProfile = 'read-write' | 'append-only';
 /** Services whose data is append-only at the database level. */
 const appendOnlyServices: ReadonlySet<ServiceName> = new Set(['audit-service']);
 
+/**
+ * Services that declare platform-wide scope (D-9): each gets a separate platform login. Set by
+ * `postgresPlatformScope` in the service catalogue (@atlas/contracts). Adding a service there needs a catalogued reason in its schema's platform_access_reason table and an entry
+ * in the privileged-access register (docs/security/SECURITY_MODEL.md); the allow-list test checks
+ * both (packages/service-kit/src/data/platform-scope.test.ts).
+ */
+export const platformScopeServices: ReadonlySet<ServiceName> = new Set(
+  (Object.entries(serviceCatalog) as [ServiceName, (typeof serviceCatalog)[ServiceName]][])
+    .filter(([, entry]) => entry.dataStores.postgresPlatformScope)
+    .map(([service]) => service),
+);
+
 export interface ServiceRole {
   service: ServiceName;
   schema: string;
   role: string;
   profile: PrivilegeProfile;
+  /** The service's platform login (D-9), or null when it never declares platform-wide scope. */
+  platformRole: string | null;
 }
 
 export function serviceRoleName(service: ServiceName): string {
   return `atlas_${service.replaceAll('-', '_')}`;
 }
 
+/** The platform login of a service, e.g. atlas_issuer_service_platform (D-9). */
+export function platformRoleName(service: ServiceName): string {
+  return `${serviceRoleName(service)}_platform`;
+}
+
 /** Environment variable holding a service's database password, e.g. DB_PASSWORD_ISSUER_SERVICE. */
 export function servicePasswordVariable(service: ServiceName): string {
   return `DB_PASSWORD_${service.replaceAll('-', '_').toUpperCase()}`;
+}
+
+/** Password variable of a service's platform login, e.g. DB_PASSWORD_ISSUER_SERVICE_PLATFORM. */
+export function platformPasswordVariable(service: ServiceName): string {
+  return `${servicePasswordVariable(service)}_PLATFORM`;
 }
 
 export function serviceRoles(): ServiceRole[] {
@@ -48,6 +77,7 @@ export function serviceRoles(): ServiceRole[] {
       schema: entry.dataStores.postgresSchema as string,
       role: serviceRoleName(service),
       profile: appendOnlyServices.has(service) ? 'append-only' : 'read-write',
+      platformRole: platformScopeServices.has(service) ? platformRoleName(service) : null,
     }));
 }
 
@@ -58,9 +88,17 @@ export function serviceRoles(): ServiceRole[] {
  *   permission       authorisation catalogue; synchronised by the migrator, read-only for services.
  */
 export const restrictedTables: Readonly<Record<string, Readonly<Record<string, string | null>>>> = {
-  '*': { tenant_context: null },
+  '*': { tenant_context: null, platform_access_reason: null, platform_access_log: null },
   identity: { permission: 'SELECT' },
 };
+
+/**
+ * Functions no ordinary service login may execute (D-9). The platform login of a service in
+ * `platformScopeServices` gets EXECUTE on begin_platform_context; nobody else but the owner does.
+ * platform_access_log_guard is a trigger function and needs no grant.
+ */
+export const platformFunction = 'begin_platform_context(text, text, text, uuid)';
+const ownerOnlyFunctions = [platformFunction, 'platform_access_log_guard()'];
 
 const ident = (value: string) => pg.escapeIdentifier(value);
 const literal = (value: string) => pg.escapeLiteral(value);
@@ -82,6 +120,8 @@ export interface ProvisionOptions {
   adminUrl: string;
   migratorPassword: string;
   servicePasswords: Partial<Record<ServiceName, string>>;
+  /** Passwords of the platform logins (D-9), for the services in platformScopeServices. */
+  platformPasswords?: Partial<Record<ServiceName, string>>;
   log?: (message: string) => void;
 }
 
@@ -103,17 +143,45 @@ export async function provisionDatabaseRoles(options: ProvisionOptions): Promise
       `GRANT CONNECT, CREATE, TEMPORARY ON DATABASE ${ident(database)} TO ${MIGRATOR_ROLE}`,
     );
 
-    for (const { service, role } of serviceRoles()) {
+    for (const { service, role, platformRole } of serviceRoles()) {
       const password = options.servicePasswords[service];
       if (!password) throw new Error(`No database password supplied for ${service}`);
-      await ensureLoginRole(client, role, password);
-      await client.query(`ALTER ROLE ${ident(role)} CONNECTION LIMIT 25`);
-      // Bound runaway queries and idle transactions at the role level as well as in the pool.
-      await client.query(`ALTER ROLE ${ident(role)} SET statement_timeout = '15s'`);
-      await client.query(
-        `ALTER ROLE ${ident(role)} SET idle_in_transaction_session_timeout = '30s'`,
-      );
-      await client.query(`GRANT CONNECT ON DATABASE ${ident(database)} TO ${ident(role)}`);
+      const logins: [string, string][] = [[role, password]];
+      if (platformRole) {
+        const platformPassword = options.platformPasswords?.[service];
+        if (!platformPassword) {
+          throw new Error(`No platform database password supplied for ${service} (D-9)`);
+        }
+        if (platformPassword === password) {
+          throw new Error(`The platform login of ${service} needs its own password (D-9)`);
+        }
+        logins.push([platformRole, platformPassword]);
+      }
+      for (const [login, secret] of logins) {
+        await ensureLoginRole(client, login, secret);
+        await client.query(`ALTER ROLE ${ident(login)} CONNECTION LIMIT 25`);
+        // Bound runaway queries and idle transactions at the role level as well as in the pool.
+        await client.query(`ALTER ROLE ${ident(login)} SET statement_timeout = '15s'`);
+        await client.query(
+          `ALTER ROLE ${ident(login)} SET idle_in_transaction_session_timeout = '30s'`,
+        );
+        await client.query(`GRANT CONNECT ON DATABASE ${ident(database)} TO ${ident(login)}`);
+        // A service login belongs to no role, in either direction: a membership would let it
+        // SET ROLE to, or inherit the rights of, another login (for example its platform login,
+        // D-9). Memberships are cluster-wide, so stray ones are removed on every provisioning.
+        const memberships = await client.query<{ role: string; member: string }>(
+          `SELECT r.rolname AS role, m.rolname AS member
+             FROM pg_auth_members a
+             JOIN pg_roles r ON r.oid = a.roleid
+             JOIN pg_roles m ON m.oid = a.member
+            WHERE m.rolname = $1 OR r.rolname = $1`,
+          [login],
+        );
+        for (const { role, member } of memberships.rows) {
+          await client.query(`REVOKE ${ident(role)} FROM ${ident(member)}`);
+          log(`removed role membership ${member} -> ${role}`);
+        }
+      }
     }
 
     // Nobody but the owner may create objects in public, or connect without an explicit grant.
@@ -169,7 +237,11 @@ export async function applyServiceGrants(
   log: (message: string) => void = () => undefined,
 ): Promise<string[]> {
   const applied: string[] = [];
-  for (const { schema, role, profile } of serviceRoles()) {
+  const logins = serviceRoles().flatMap(({ schema, role, profile, platformRole }) => [
+    { schema, role, profile, platform: false },
+    ...(platformRole ? [{ schema, role: platformRole, profile, platform: true }] : []),
+  ]);
+  for (const { schema, role, profile, platform } of logins) {
     const [schemaExists, roleExists] = await Promise.all([
       client.query('SELECT 1 FROM pg_namespace WHERE nspname = $1', [schema]),
       client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role]),
@@ -197,6 +269,16 @@ export async function applyServiceGrants(
       await client.query(`REVOKE ALL ON ${s}.${ident(table)} FROM ${r}`);
       if (privileges) await client.query(`GRANT ${privileges} ON ${s}.${ident(table)} TO ${r}`);
     }
+    // Platform-wide scope (D-9): only the platform login may declare it.
+    for (const signature of ownerOnlyFunctions) {
+      const name = `${schema}.${signature}`;
+      const present = await client.query('SELECT to_regprocedure($1) AS present', [name]);
+      if (!present.rows[0]?.present) continue;
+      await client.query(`REVOKE ALL ON FUNCTION ${s}.${signature} FROM ${r}`);
+      if (platform && signature === platformFunction) {
+        await client.query(`GRANT EXECUTE ON FUNCTION ${s}.${signature} TO ${r}`);
+      }
+    }
     // Migration history belongs to the migrator alone.
     const history = await client.query('SELECT to_regclass($1) AS present', [
       `${schema}.${MIGRATIONS_TABLE}`,
@@ -211,8 +293,9 @@ export async function applyServiceGrants(
     await client.query(
       `ALTER DEFAULT PRIVILEGES IN SCHEMA ${s} GRANT USAGE, SELECT ON SEQUENCES TO ${r}`,
     );
-    applied.push(`${schema} → ${role} (${profile})`);
-    log(`granted ${schema} to ${role} (${profile})`);
+    const label = `${profile}${platform ? ', platform scope' : ''}`;
+    applied.push(`${schema} → ${role} (${label})`);
+    log(`granted ${schema} to ${role} (${label})`);
   }
   return applied;
 }

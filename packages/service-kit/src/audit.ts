@@ -9,7 +9,7 @@ import type { FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { AccessDeniedEvent } from './auth/access.js';
 import { enqueueEvent } from './data/outbox.js';
-import { inScope, systemScope, type Queryable } from './data/scope.js';
+import { inPlatformScope, inScope, type Queryable } from './data/scope.js';
 import { buildEnvelope } from './messaging.js';
 
 /**
@@ -99,11 +99,23 @@ export function createAuditWriter(options: AuditWriterOptions) {
     async record(client: Queryable, correlationId: string, entry: AuditEntry): Promise<void> {
       await enqueueEvent(client, options.schema, envelopeFor(entry, correlationId));
     },
-    /** Records an entry in its own transaction (e.g. access denied: there is no business change). */
+    /**
+     * Records an entry in its own transaction (e.g. access denied: there is no business change).
+     * A tenant entry is appended in that tenant's scope; only an entry on the platform chain needs
+     * platform-wide scope, for the catalogued reason `denial.platform-chain` (D-9, path P2).
+     */
     async recordDetached(pool: pg.Pool, correlationId: string, entry: AuditEntry): Promise<void> {
-      await inScope(pool, systemScope, (client) =>
-        enqueueEvent(client, options.schema, envelopeFor(entry, correlationId)),
-      );
+      const append = (client: Queryable) =>
+        enqueueEvent(client, options.schema, envelopeFor(entry, correlationId));
+      if (entry.tenantId) {
+        await inScope(pool, { kind: 'tenant', tenantIds: [entry.tenantId] }, append);
+      } else {
+        await inPlatformScope(
+          pool,
+          { reason: 'denial.platform-chain', correlationId, actor: options.service },
+          append,
+        );
+      }
     },
   };
 }

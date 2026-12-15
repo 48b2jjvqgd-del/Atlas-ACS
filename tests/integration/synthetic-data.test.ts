@@ -44,6 +44,7 @@ const baseEnv = (environment: string, service: string) => ({
   LOG_LEVEL: 'silent',
   PORT: '0',
   DATABASE_URL: db.roleUrl(service),
+  PLATFORM_DATABASE_URL: db.platformRoleUrl(service),
   RABBITMQ_URL: infrastructure.rabbitmqUrl,
   OIDC_ISSUER_URL: TEST_ISSUER,
   SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
