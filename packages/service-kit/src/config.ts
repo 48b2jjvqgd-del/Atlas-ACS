@@ -1,4 +1,9 @@
-import { serviceCatalog, type ServiceName } from '@atlas/contracts';
+import {
+  hasPlatformProcess,
+  platformProcessOwner,
+  serviceCatalog,
+  type ServiceName,
+} from '@atlas/contracts';
 import {
   booleanStringSchema,
   commaListSchema,
@@ -105,7 +110,9 @@ export type BaseConfig = z.infer<z.ZodObject<ReturnType<typeof baseConfigShape>>
   DATABASE_URL?: string;
   /**
    * The service's platform login (D-9, ADR-042): the only connection that may declare
-   * platform-wide scope. Required exactly when the catalogue sets postgresPlatformScope.
+   * platform-wide scope. Required exactly when the catalogue sets postgresPlatformScope and the
+   * service has no separate platform process; that process then requires it instead, and the
+   * service refuses to start if it is given one.
    */
   PLATFORM_DATABASE_URL?: string;
   VALKEY_URL?: string;
@@ -161,11 +168,24 @@ export function loadServiceConfig<TShape extends z.ZodRawShape>(
     dependencyShape[key] = dependencyUrlSchemas[key];
   }
 
-  if (
-    dependencies.includes('postgres') &&
-    serviceCatalog[service].dataStores.postgresPlatformScope
-  ) {
-    dependencyShape.PLATFORM_DATABASE_URL = dependencyUrlSchemas.DATABASE_URL;
+  if (dependencies.includes('postgres')) {
+    if (platformProcessOwner(service)) {
+      // A privileged process connects with the platform login only.
+      delete dependencyShape.DATABASE_URL;
+      dependencyShape.PLATFORM_DATABASE_URL = dependencyUrlSchemas.DATABASE_URL;
+    } else if (hasPlatformProcess(service)) {
+      // Fail closed: the request process must never hold the platform credentials (D-9).
+      if (resolved.PLATFORM_DATABASE_URL !== undefined) {
+        throw new ConfigurationError([
+          {
+            key: 'PLATFORM_DATABASE_URL',
+            message: 'must not be given to this service; only its platform process may hold it',
+          },
+        ]);
+      }
+    } else if (serviceCatalog[service].dataStores.postgresPlatformScope) {
+      dependencyShape.PLATFORM_DATABASE_URL = dependencyUrlSchemas.DATABASE_URL;
+    }
   }
 
   const callsServices = (security.calls?.length ?? 0) > 0;

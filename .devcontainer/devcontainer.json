@@ -31,7 +31,7 @@
     "8025": { "label": "Mailpit", "onAutoForward": "silent" },
     "8180": { "label": "Keycloak", "onAutoForward": "silent" },
     "4173": { "label": "Portal (Vite preview / E2E)", "onAutoForward": "silent" },
-    "4001-4012": { "label": "ATLAS services", "onAutoForward": "silent" },
+    "4001-4013": { "label": "ATLAS services", "onAutoForward": "silent" },
     // Data stores and the message broker are reached from inside the Codespace only.
     "5432": { "label": "PostgreSQL", "onAutoForward": "ignore" },
     "6379": { "label": "Valkey", "onAutoForward": "ignore" },

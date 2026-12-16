@@ -10,6 +10,9 @@
 - Integration with an external OpenID Connect provider (Keycloak locally).
 - Source of the permission set used for permission-driven portal navigation.
 
+- Issuer invitations, accepted at once and processed in the background (ADR-043). `INVITATION_INTERVAL_MS`
+  (default 1000) sets how often. A failure is logged with the invitation's id, never shown to the issuer.
+
 ## Does not own
 
 Cardholder authentication, which is the challenge-engine domain.

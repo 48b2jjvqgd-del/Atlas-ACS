@@ -4,7 +4,12 @@ import { injectTraceContext } from '@atlas/observability';
 import pg from 'pg';
 import type { EventPublisher } from '../messaging.js';
 import { randomUUID } from 'node:crypto';
-import { declarePlatformContext, platformPoolFor, type Queryable } from './scope.js';
+import {
+  contextSchemaOf,
+  declarePlatformContext,
+  platformPoolFor,
+  type Queryable,
+} from './scope.js';
 
 /**
  * Transactional outbox (Stage 1A).
@@ -55,6 +60,18 @@ export async function enqueueEvent(
       JSON.stringify(envelope),
       injectTraceContext().traceparent ?? null,
     ],
+  );
+}
+
+/**
+ * Appends an access-denied event that belongs to no tenant, from a process that holds no platform
+ * login (D-9, path P2), through <schema>.append_platform_denial(). The function refuses any other
+ * event, so it gives the ordinary login no general way to write platform rows and none to read.
+ */
+export async function appendPlatformDenial(pool: pg.Pool, envelope: EventEnvelope): Promise<void> {
+  await pool.query(
+    `SELECT ${pg.escapeIdentifier(contextSchemaOf(pool))}.append_platform_denial($1, $2::jsonb, $3)`,
+    [envelope.id, JSON.stringify(envelope), injectTraceContext().traceparent ?? null],
   );
 }
 

@@ -62,8 +62,8 @@ Decision log in lightweight ADR form.
 | 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design)                  |
 | 040 | View as issuer (read-only, narrowed) and take control for platform users     | Proposed (Stage 1A)                |
 | 041 | Offboarding takes effect after a cancellable grace period                    | Proposed (Stage 1A)                |
-| 042 | F-02 tenant isolation; platform-wide scope on its own recorded login (D-9)   | Proposed (F-02)                    |
-| 043 | Issuer invitations do not disclose whether an account exists (D-15)          | Proposed (F-02)                    |
+| 042 | F-02 tenant isolation; platform-wide scope on its own recorded login (D-9)   | Approved with conditions (F-02)    |
+| 043 | Issuer invitations do not disclose whether an account exists (D-15)          | Proposed, revised (F-02)           |
 
 ---
 
@@ -89,12 +89,12 @@ navigation. _Rationale:_ one design system and codebase; access is enforced by t
 
 ### ADR-004 Backend-enforced tenant isolation and granular permissions
 
-See [SECURITY_MODEL.md](../security/SECURITY_MODEL.md#tenant-isolation). Delivered in Stage 1A.
+See [SECURITY_MODEL.md](../security/SECURITY_MODEL.md#tenant-isolation--implemented-stage-1a). Delivered in Stage 1A.
 
 ### ADR-005 Open-source-first
 
 Prefer maintained, permissively licensed components; record every licence
-([register](../MIGRATION_STRATEGY.md#dependency-and-licence-register)).
+([register](../MIGRATION_STRATEGY.md#dependency-and-licence-review)).
 
 ### ADR-006 Docker-based local development
 
@@ -141,7 +141,7 @@ For now, one PostgreSQL instance, one schema per owning service, each with its o
 **Condition (owner's requirement).** Individual database credentials for each service, with permissions
 restricted to that service's own schema, must be implemented and tested **before any sensitive domain
 functionality is built**. This is a Stage 1A deliverable and a prerequisite for Stage 1B. Specification:
-[DATA_MODEL.md](../architecture/DATA_MODEL.md#mandatory-gate-per-service-credentials-and-restricted-permissions).
+[DATA_MODEL.md](../architecture/DATA_MODEL.md#mandatory-gate-per-service-credentials-and-restricted-permissions--implemented-in-stage-1a).
 
 ### ADR-013 Plain-SQL migrations with per-owner history — _Accepted (general approval)_
 
@@ -723,9 +723,13 @@ condition 1 and need their own owner-approved decision.
 **Current behaviour.** None of the above exists yet. Dead letters stay in the broker DLQs and are
 replayed directly (ADR-038, MESSAGING.md). Issuer offboarding is a single-person operation today: one
 user holding `issuer.status.manage` requests it, with no second approver and no decision record; the
-issuer becomes `offboarding` (pending, cancellable) and issuer-service sets `offboarded` when the
+issuer becomes `offboarding` (pending, cancellable) and issuer-platform-service sets `offboarded` when the
 grace period ends (ADR-041). The two-person offboarding decision is an approved design, unimplemented until
 F02-S6 and its acceptance gates (AM-13, AM-18) pass.
+
+**Finding on tenant isolation (15 December 2026).** Dead letters have no tenant isolation today, so under
+the owner's direction this blocks the closure of F-02. The finding, and the milestone for this ADR, are in
+[F02_DEAD_LETTER_CUSTODY.md](../security/F02_DEAD_LETTER_CUSTODY.md).
 
 **Status.** Design only. Nothing in this ADR is implemented; all 22 acceptance gates are open. This
 ADR does not authorise implementation, and it does not resolve or narrow Stage 1B entry condition 1
@@ -778,12 +782,12 @@ gateway), not yet reviewed or accepted by the owner.
 `offboarding` (pending) for a grace period, `OFFBOARDING_GRACE_PERIOD_MS` (default 7 days). During it
 the issuer is treated as suspended, and a holder of `issuer.status.manage` can cancel, which restores
 exactly the status it had before (`onboarding`, `active` or `suspended`). When the grace period ends,
-issuer-service completes the offboarding: the issuer becomes `offboarded`, which stays terminal and
+issuer-platform-service completes the offboarding: the issuer becomes `offboarded`, which stays terminal and
 irreversible. `offboarded` can no longer be requested directly.
 
 - **Database.** `issuer.tenant` gains `offboard_at` and `status_before_offboarding`; a constraint
   keeps them set exactly while the status is `offboarding`.
-- **Completion.** issuer-service checks every `OFFBOARDING_CHECK_INTERVAL_MS` (default 1 minute) and
+- **Completion.** issuer-platform-service (ADR-042) checks every `OFFBOARDING_CHECK_INTERVAL_MS` (default 1 minute) and
   completes due offboardings with row locks (`SKIP LOCKED`), so several instances never complete one
   twice. _Narrowed for F-02 (ADR-042):_ only the scan for due issuer ids is cross-tenant. Each
   completion and its audit event run in one transaction in that issuer's own tenant scope; the state
@@ -809,15 +813,18 @@ retirement waiting period (D-9) counts from completion, not from the request.
 `offboarded`, refusal of the wrong cancel target, cancel) and a manual check of completion; not yet
 reviewed or accepted by the owner.
 
-## F-02 tenant-isolation decisions (proposed, for owner ratification)
+## F-02 tenant-isolation decisions
 
 "D-9" and "D-15" below are the identifiers in the
 [lifecycle blocker register](../security/LIFECYCLE_BLOCKER_REGISTER.md). ADR-039 has its own, unrelated
 D-9 (the cooling-off period).
 
-### ADR-042 F-02 tenant isolation; platform-wide scope on its own recorded login — _Proposed_
+### ADR-042 F-02 tenant isolation; platform-wide scope on its own recorded login — _Approved with conditions_
 
-**Status.** _Implemented, Tested. Outstanding: independent verification and owner ratification of D-9._
+**Status (15 December 2026).** The owner approved the approach (D-9) on condition that a compromised
+ordinary issuer-service process cannot obtain or use the platform login. _Implemented, Tested:_ the
+condition, for issuer-service, by a process split. _Outstanding:_ independent verification, and an owner
+decision on identity- and audit-service, which still hold both logins in one process.
 
 **Decision.**
 
@@ -829,6 +836,10 @@ D-9 (the cooling-off period).
   Platform-wide scope is declared with `begin_platform_context(reason, correlation id, actor,
 tenant)`, which only a service's _platform login_ (`atlas_<service>_platform`) may execute. Only
   issuer-, identity- and audit-service have one, with its own password (`PLATFORM_DATABASE_URL`).
+- **Separate process for issuer-service.** The platform login belongs to `issuer-platform-service`,
+  which relays the issuer outbox, completes due offboardings and answers the platform-wide issuer list.
+  `issuer-service` handles every issuer request with its ordinary login and refuses to start if it is
+  given the platform one.
 - **Reasons.** The reason must be in the schema's `platform_access_reason` table, which only a
   migration changes, and in the privileged-access register (SECURITY_MODEL).
 - **Record.** Each committed declaration is recorded in `platform_access_log`: login, transaction,
@@ -853,43 +864,100 @@ property of a connection that the database can check and application code cannot
 | One login with `SET ROLE` to a privileged role                | Anyone able to run SQL on the connection can run `SET ROLE`                                                    |
 | A secret or token passed to the context function              | The service holds it in the same process; the database must also store or verify it, and it can leak into logs |
 | `BYPASSRLS` role for background work                          | Removes the policies altogether; nothing is declared or recorded                                               |
-| Separate deployables for platform-wide work                   | Stronger, and still the production direction (ADR-034), but a change of architecture beyond F-02               |
+| Keep both logins in issuer-service                            | Fails the owner's condition: whoever controls the process reads both passwords from its memory                 |
 | Outbox without RLS, with prompt purging or minimised payloads | Unpublished rows would still be exposed; the ROADMAP rules out purging alone                                   |
 
-**Costs and residual risk.** Three more logins to provision and rotate, and a second pool (at most 5
-connections) in three services. A compromised process of one of those services holds both logins, so
-this does not contain it. Any login can still declare any tenant list. The log is protected from the
-services, not from the migrator or a superuser, and nothing alerts on it. Migrations and application
-must be deployed, and rolled back, together (MIGRATION_STRATEGY).
+**Verification of the owner's condition.** At commit `8a1a997` issuer-service held both passwords in one
+process, so the condition was not met. It is now met for issuer-service:
 
-### ADR-043 Issuer invitations do not disclose whether an account exists — _Proposed_
+| Route to the platform login from issuer-service | What stops it                                                                                                                                       |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read it from the process, its configuration     | The container is not given it; the process exits at start if it is (`config.ts`, `compose-secrets.test.mjs`)                                        |
+| Read or reset it in the database                | No access to password hashes, role changes, `SET ROLE`, server files or extensions (`database-tenant-isolation.test.ts`)                            |
+| Declare platform-wide scope on its own login    | Not executable by that login, in any schema                                                                                                         |
+| Ask the privileged process                      | The identity provider refuses issuer-service a token for it, and its one route accepts only the gateway with a user token that holds the permission |
+| Use the denial function                         | `issuer.append_platform_denial` adds one access-denied event without an issuer, returns nothing, is logged, and refuses every other event           |
 
-**Status.** _Implemented, Tested. Outstanding: independent verification and owner ratification of D-15._
+issuer-service also no longer receives a broker or cache credential.
 
-**Decision.** An issuer administrator who invites an email address gets the same status, body and audit
-entries, after the same minimum time, whether the address is new, has an account with another issuer or
-the platform, or belongs to a disabled account.
+**Residual risk.**
 
-- **Projection.** Until a person has signed in after joining the issuer, the issuer sees the email as
-  their name, the status `invited` and no last sign-in. The creation date is the start of the
-  membership (`tenant_role_assignment.member_since`, which a change of roles carries over). Nothing
-  that came from another issuer is shown.
-- **Disabled accounts.** The invitation succeeds and the account stays disabled. Platform
-  administrators, who may see every account, still get a `409` for platform invitations.
-- **Timing.** The response takes at least `INVITATION_MIN_RESPONSE_MS` (default 1500), which hides the
-  round trip to the identity provider for new accounts. Errors take as long as successes.
-- **Other routes.** The account-status route answers `404` for a user in none of the caller's issuers.
-- **Diagnostics.** Operators can see the difference in the service log, by id and without the email.
+- **A fully compromised `issuer-platform-service`** can declare platform-wide scope for any reason
+  catalogued in the `issuer` schema, and so read and change every issuer, its configuration and its
+  outbox. It cannot reach another service's schema, rewrite the access log or change the audit trail. It
+  also holds the shared broker credential, so it can publish events and read queues (ROADMAP entry
+  condition 4). Its exposure is small: one read-only route, one caller, no request body. Each use is
+  recorded, but nothing alerts on the record.
+- **identity-service and audit-service are not split.** Each still holds both logins in the process that
+  also answers issuer requests (`/v1/tenants/:id/users`, `/v1/tenants/:id/audit`). A compromise of either
+  gives platform-wide access to its schema. Splitting identity-service is the larger task, because
+  resolving a principal, which every request needs, reads memberships across issuers.
+- **A compromised ordinary process can still declare any issuer's id** and reach that issuer's rows in
+  its own schema. It must know the id. Closing this needs a context the service cannot mint (ADR-034).
+- **A user token captured by issuer-service** can be replayed against the routes that accept it only from
+  a caller the route allows; issuer-service is not such a caller for any platform-wide route.
+- **Where secrets meet.** The one-off migration job holds every database password, and a developer's
+  `.env` holds every secret. Neither is a runtime request handler; production needs separate secret
+  access per workload.
+- The access log is protected from the services, not from the migrator or a superuser.
 
-**Why.** Otherwise any issuer administrator could test addresses and learn who is a customer or employee
-of a competing issuer.
+**Costs.** Three more logins, one more process to run, and migrations that must be deployed and rolled
+back with the application (MIGRATION_STRATEGY).
 
-**Alternatives considered.** Keeping the disclosure (rejected: it crosses the issuer boundary);
-accounts per issuer (changes the identity model and ends single sign-on for shared users); an
-invitation accepted by the invitee before any membership exists (strongest, but a new flow and user
-interface; a candidate for a later stage).
+### ADR-043 Issuer invitations do not disclose whether an account exists — _Proposed (revised)_
 
-**Costs and residual risk.** Invitations take at least 1.5 s. Issuers see an email instead of a name
-until the person signs in. If the identity provider takes longer than the minimum, the difference
-shows again, so the minimum must stay above its usual latency. An issuer administrator can infer that a
-member _of their own issuer_ also belongs elsewhere, because disabling that account is refused (`403`).
+**Status (15 December 2026).** The owner rejected the first version, which relied on a minimum response
+time of 1.5 s. This revision replaces it with an asynchronous workflow. _Implemented, Tested. Outstanding:
+independent verification and owner approval of the revision._
+
+**Decision.** An invitation is accepted at once and carried out later. The request does not look the
+account up, so there is no difference to hide.
+
+- **API.** `POST /v1/tenants/:id/users` answers `202` with `{ status: "accepted", email, roles }`, exactly
+  what the issuer sent. It returns no id. Errors depend only on the request and on the issuer itself:
+  unknown role, offboarded issuer, no permission, inviting oneself.
+- **What the issuer sees.** Until the person signs in, the user list shows the invitation: the email, the
+  status `invited`, the roles, the time of the invitation and the invitation's own id. Roles can be
+  changed and the invitation withdrawn by that id. Once they sign in, the list shows the member.
+- **Processing.** The request stores the desired state in `identity.user_invitation` (row-level security,
+  one row per issuer and email). A worker in identity-service finds or creates the account, adds the
+  membership and sends the set-up email to new accounts. A disabled account gets the membership and
+  stays disabled.
+- **Retries.** A failed attempt is retried after 2, 4, 8 seconds and so on, up to 15 minutes, without
+  end. Nothing is dropped except when the issuer itself has been offboarded.
+- **Idempotency.** A row is leased for 60 seconds while it is processed, and no lock is held during calls
+  to the identity provider. Every request raises the row's revision; a worker with an older revision
+  writes nothing. Accounts are found or created by email, and memberships are sets of roles. A crash at
+  any point leads to a repeat with the same result. The set-up email can be sent twice.
+- **Audit.** The issuer's audit trail records the invitation when it is made. Completion is not recorded
+  there, because its time would tell a new account from an existing one.
+- **Diagnostics.** Failures stay internal: attempts and an error code on the row, and log entries with ids
+  but no email, at error level from the fifth attempt. The issuer is told nothing, because only a new
+  account can fail at the identity provider.
+
+**Why this fits the architecture.** It repeats the pattern of the transactional outbox (ADR-028) and the
+offboarding job (ADR-041): state in PostgreSQL, a scan for due ids, then one transaction per issuer in that
+issuer's scope. The broker is not used: events are visible to every service that holds the shared broker
+credential, and would carry email addresses.
+
+**Alternatives considered.**
+
+| Alternative                                  | Why not                                                                                           |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Minimum response time (the first version)    | Rejected by the owner. It fails when the identity provider is slower than the minimum             |
+| A message on RabbitMQ                        | Puts email addresses on a broker that every service can read, and needs the same state row anyway |
+| The invitee accepts before membership exists | Strongest, but a new flow and user interface; a candidate for a later stage                       |
+| Separate accounts per issuer                 | Changes the identity model and ends single sign-on for shared users                               |
+
+**Residual risk.**
+
+- An issuer administrator can infer that a _signed-in member of their own issuer_ also belongs elsewhere,
+  because disabling a shared account is refused (`403`). Closing this makes account status a platform-only
+  operation, an owner decision.
+- When somebody signs in, the issuer sees it. A person who already had an account may be quicker to do so.
+- The same statements run for every email. Differences of the order of normal database jitter are not
+  excluded, for example when a worker holds the same row for an instant.
+- An issuer whose invitation keeps failing sees only `invited`. Support has to look in the service log.
+- If an invitation is withdrawn while the provider is creating the account, the account can remain there
+  without any membership or access in ATLAS.
+- The inviter's permission is checked when the invitation is made, not again when it is processed.

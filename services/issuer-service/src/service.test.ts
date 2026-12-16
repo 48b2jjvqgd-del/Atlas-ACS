@@ -12,8 +12,6 @@ const env = {
   PORT: '0',
   READINESS_CHECK_TIMEOUT_MS: '1500',
   DATABASE_URL: 'postgres://atlas:test@127.0.0.1:1/atlas',
-  PLATFORM_DATABASE_URL: 'postgres://atlas_platform:test@127.0.0.1:1/atlas',
-  RABBITMQ_URL: 'amqp://atlas:test@127.0.0.1:1',
   OIDC_ISSUER_URL: TEST_ISSUER,
   SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
   IDP_ADMIN_ENABLED: 'false',
@@ -61,7 +59,7 @@ describe('issuer-service', () => {
     const service = await start();
     const response = await service.app.inject({ method: 'GET', url: '/health/ready' });
     const body = readinessResponseSchema.parse(response.json());
-    expect(body.checks.map((check) => check.name).sort()).toEqual(['postgres', 'rabbitmq']);
+    expect(body.checks.map((check) => check.name).sort()).toEqual(['postgres']);
     expect(response.statusCode).toBe(503);
   });
 
@@ -82,6 +80,15 @@ describe('issuer-service', () => {
       code: 'UNAUTHENTICATED',
       detail: 'User token required',
     });
+  });
+
+  it('refuses to start with the platform database login (D-9, ADR-042)', async () => {
+    await expect(
+      createService(definition, {
+        ...env,
+        PLATFORM_DATABASE_URL: 'postgres://atlas_platform:test@127.0.0.1:1/atlas',
+      }),
+    ).rejects.toThrow(/PLATFORM_DATABASE_URL/);
   });
 
   it('requires identity-provider settings', async () => {

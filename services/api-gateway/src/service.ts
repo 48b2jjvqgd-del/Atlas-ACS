@@ -820,10 +820,21 @@ export const definition = defineService({
       if (!forwardable) throw new AtlasError('NOT_FOUND');
       const { pathname } = forwardable;
       const path = `${pathname}${forwardable.search}`;
-      const target = routeTable.find((entry) => entry.pattern.test(pathname))?.service;
+      let target = routeTable.find((entry) => entry.pattern.test(pathname))?.service;
       if (!target || !SESSION_PATHS.test(pathname)) throw new AtlasError('NOT_FOUND');
       const session = await requireSession(request, reply);
       await checkCsrf(request, session.record);
+
+      // The platform-wide issuer listing is answered by the process that holds the platform
+      // database login; issuer-service cannot answer it (D-9, ADR-042). Both check the caller again.
+      if (
+        target === 'issuer-service' &&
+        pathname === '/v1/tenants' &&
+        request.method === 'GET' &&
+        authorizer(await principalOf(request, session)).tenantIds('issuer.read') === 'all'
+      ) {
+        target = 'issuer-platform-service';
+      }
 
       // View as issuer is read-only (ADR-040). The services refuse writes too; this is the edge.
       const { viewAs } = session.record;

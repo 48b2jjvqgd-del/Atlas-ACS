@@ -67,10 +67,25 @@ async function issuerAccount(label: string) {
     displayName: `Synthetic ${label}`,
     roles: ['reporting-user'],
   });
-  expect(invited.status).toBe(201);
-  const user = new PortalUser();
-  await user.signIn(email);
-  return { email, subject, user, userId: invited.body.data.id as string };
+  expect(invited.status).toBe(202);
+  // The account is linked in the background (ADR-043); until then a sign-in has no access.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const user = new PortalUser();
+    if (
+      !(await user.signIn(email).then(
+        () => true,
+        () => false,
+      ))
+    )
+      continue;
+    const session = await user.session();
+    const principal = session.body?.data?.principal as
+      { userId: string; tenants: { tenantId: string }[] } | undefined;
+    if (principal?.tenants?.some((tenant) => tenant.tenantId === MERIDIAN))
+      return { email, subject, user, userId: principal.userId };
+  }
+  throw new Error(`${email} did not become a member of the issuer in time`);
 }
 
 afterAll(async () => {

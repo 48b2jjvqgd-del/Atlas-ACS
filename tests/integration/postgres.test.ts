@@ -76,6 +76,7 @@ describe('migrations', () => {
       '20261211090000_offboarding-grace-period',
       '20261214090000_outbox-tenant-isolation',
       '20261214100000_platform-scope-capability',
+      '20261215090000_platform-denial-append',
     ]);
     expect(up.identity?.length).toBeGreaterThan(0);
     expect(up.audit?.length).toBeGreaterThan(0);
@@ -92,7 +93,7 @@ describe('migrations', () => {
     // The newest identity migration rolls back and re-applies cleanly on its own as well.
     await migrate({ databaseUrl: testUrl, direction: 'down', owner: 'identity', count: 1 });
     await migrate({ databaseUrl: testUrl, direction: 'up' });
-    await migrate({ databaseUrl: testUrl, direction: 'down', owner: 'issuer', count: 8 });
+    await migrate({ databaseUrl: testUrl, direction: 'down', owner: 'issuer', count: 9 });
     status = await migrationStatus(testUrl);
     expect(status.find((s) => s.schema === 'issuer')?.applied).toEqual([]);
     const tableGone = await admin(async () => {

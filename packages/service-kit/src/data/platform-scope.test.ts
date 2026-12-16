@@ -78,8 +78,15 @@ const declared: Record<
     register: ['P5'],
     why: 'IdP event sync maps events to any user',
   },
-  'services/issuer-service/src/service.ts': {
-    tokens: { inPlatformScope: 2, inAuthorisedScope: 2 },
+  'services/identity-service/src/invitations.ts': {
+    tokens: { inPlatformScope: 2 },
+    reasons: ['invitation.due-scan'],
+    register: ['P8'],
+    why: 'invitation worker finds due invitation ids; each runs in its issuer’s scope (ADR-043)',
+  },
+  // issuer-service itself is absent: the request process holds no platform login (D-9, ADR-042).
+  'services/issuer-platform-service/src/service.ts': {
+    tokens: { inPlatformScope: 3 },
     reasons: ['issuer.platform-read', 'offboarding.due-scan'],
     register: ['P6', 'P7'],
     why: 'offboarding due-scan (ids only, ADR-041); platform issuer listing',

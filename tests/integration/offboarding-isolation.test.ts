@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createLogger } from '@atlas/observability';
-import { completeDueOffboardings } from '@atlas/issuer-service/service';
+import { completeDueOffboardings } from '@atlas/issuer-platform-service/service';
 import {
   createAuditWriter,
   createPostgresConnector,

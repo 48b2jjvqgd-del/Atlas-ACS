@@ -113,9 +113,12 @@ export function TenantUsers({ tenantId, issuerName }: { tenantId: string; issuer
                         <Button variant="ghost" onClick={() => setEditing(user)}>
                           Roles
                         </Button>
-                        <Button variant="ghost" onClick={() => setToggling(user)}>
-                          {user.status === 'disabled' ? 'Enable' : 'Disable'}
-                        </Button>
+                        {/* An invitation has no account to disable yet; it can be removed. */}
+                        {user.status !== 'invited' && (
+                          <Button variant="ghost" onClick={() => setToggling(user)}>
+                            {user.status === 'disabled' ? 'Enable' : 'Disable'}
+                          </Button>
+                        )}
                         <Button variant="ghost" onClick={() => setRemoving(user)}>
                           Remove
                         </Button>
@@ -139,7 +142,7 @@ export function TenantUsers({ tenantId, issuerName }: { tenantId: string; issuer
             await identity.inviteTenantUser(tenantId, body);
             toast(
               'success',
-              `${body.email} invited. They will receive an email to set their password.`,
+              `Invitation for ${body.email} accepted. If they need to set a password, they will receive an email.`,
             );
             setInviting(false);
             await users.reload();

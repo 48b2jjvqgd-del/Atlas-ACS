@@ -204,7 +204,7 @@ export async function recordSignIn(client: Queryable, subject: string): Promise<
   await client.query(
     `UPDATE identity.user_account
         SET last_sign_in_at = now(), status = CASE WHEN status = 'invited' THEN 'active' ELSE status END
-      WHERE idp_subject = $1`,
+      WHERE idp_subject = $1 AND status <> 'disabled'`,
     [subject],
   );
 }
@@ -352,21 +352,40 @@ export function tenantUserView(row: TenantUserRow): TenantUser {
   };
 }
 
+/**
+ * Members who still have an open invitation are left out: the issuer sees the invitation instead
+ * (D-15, invitations.ts), so the account, and when it was linked, stay hidden until they sign in.
+ */
 const tenantUserQuery = `
   SELECT ${userColumns}, a.tenant_id, array_agg(a.role_key ORDER BY a.role_key) AS roles,
          min(a.member_since) AS member_since
     FROM identity.tenant_role_assignment a
     JOIN identity.user_account u ON u.id = a.user_id
-   WHERE a.tenant_id = $1`;
+   WHERE a.tenant_id = $1
+     AND NOT EXISTS (
+       SELECT 1 FROM identity.user_invitation i
+        WHERE i.tenant_id = a.tenant_id AND i.user_id = a.user_id
+          AND (u.last_sign_in_at >= i.created_at) IS NOT TRUE)`;
 
 export async function listTenantUsers(client: Queryable, tenantId: string): Promise<TenantUser[]> {
   const result = await client.query<TenantUserRow>(
     `${tenantUserQuery} GROUP BY u.id, a.tenant_id`,
     [tenantId],
   );
-  return result.rows
-    .map(tenantUserView)
-    .sort((a, b) => a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id));
+  return result.rows.map(tenantUserView);
+}
+
+/** A member the issuer already sees as a member, by email. Not someone it only invited. */
+export async function findTenantUserByEmail(
+  client: Queryable,
+  tenantId: string,
+  email: string,
+): Promise<TenantUser | undefined> {
+  const result = await client.query<TenantUserRow>(
+    `${tenantUserQuery} AND u.email = $2 GROUP BY u.id, a.tenant_id`,
+    [tenantId, email],
+  );
+  return result.rows[0] ? tenantUserView(result.rows[0]) : undefined;
 }
 
 /** One member of one issuer, as that issuer sees them; undefined if not a member. */
@@ -400,6 +419,8 @@ export async function replaceTenantRoles(
   tenantId: string,
   roles: readonly string[],
   grantedBy: string,
+  /** Start of a membership that does not exist yet; now by default. */
+  newMemberSince: string | null = null,
 ): Promise<void> {
   // Only the difference is written, so a role kept keeps when and by whom it was granted. New roles
   // carry the start of the existing membership, even if every role is replaced (D-15: the issuer's
@@ -409,7 +430,7 @@ export async function replaceTenantRoles(
       WHERE user_id = $1 AND tenant_id = $2`,
     [userId, tenantId],
   );
-  const memberSince = membership.rows[0]?.member_since ?? null;
+  const memberSince = membership.rows[0]?.member_since ?? newMemberSince;
   await client.query(
     `DELETE FROM identity.tenant_role_assignment
       WHERE user_id = $1 AND tenant_id = $2 AND NOT (role_key = ANY ($3::text[]))`,

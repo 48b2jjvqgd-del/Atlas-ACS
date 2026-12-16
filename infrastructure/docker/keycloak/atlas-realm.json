@@ -448,6 +448,29 @@
       ]
     },
     {
+      "name": "aud-issuer-platform-service",
+      "description": "Service token audience: issuer-platform-service",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience-issuer-platform-service",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "atlas-issuer-platform-service",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "name": "atlas-api",
       "description": "Audience for portal user tokens forwarded to ATLAS services",
       "protocol": "openid-connect",
@@ -520,7 +543,12 @@
         "client_credentials.use_refresh_token": "false"
       },
       "defaultClientScopes": ["basic"],
-      "optionalClientScopes": ["aud-identity-service", "aud-issuer-service", "aud-audit-service"]
+      "optionalClientScopes": [
+        "aud-identity-service",
+        "aud-issuer-service",
+        "aud-issuer-platform-service",
+        "aud-audit-service"
+      ]
     },
     {
       "clientId": "atlas-svc-identity-service",
@@ -549,6 +577,25 @@
       "publicClient": false,
       "clientAuthenticatorType": "client-secret",
       "secret": "${KEYCLOAK_CLIENT_SECRET_ISSUER_SERVICE}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "attributes": {
+        "access.token.lifespan": "300",
+        "client_credentials.use_refresh_token": "false"
+      },
+      "defaultClientScopes": ["basic"],
+      "optionalClientScopes": ["aud-identity-service"]
+    },
+    {
+      "clientId": "atlas-svc-issuer-platform-service",
+      "name": "ATLAS service: issuer-platform-service",
+      "description": "Service identity for issuer-platform-service (OAuth 2.0 client credentials).",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${KEYCLOAK_CLIENT_SECRET_ISSUER_PLATFORM_SERVICE}",
       "standardFlowEnabled": false,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
@@ -863,6 +910,11 @@
       "username": "service-account-atlas-svc-issuer-service",
       "enabled": true,
       "serviceAccountClientId": "atlas-svc-issuer-service"
+    },
+    {
+      "username": "service-account-atlas-svc-issuer-platform-service",
+      "enabled": true,
+      "serviceAccountClientId": "atlas-svc-issuer-platform-service"
     },
     {
       "username": "service-account-atlas-svc-audit-service",

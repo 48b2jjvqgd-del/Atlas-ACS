@@ -21,20 +21,14 @@ import {
   defineService,
   diffFields,
   enqueueEvent,
-  EventPublisher,
   inScope,
   isUniqueViolation,
-  OutboxRelay,
   readPackageVersion,
-  inAuthorisedScope,
-  inPlatformScope,
   scopeFor,
   tenantScope,
-  type AuditWriter,
 } from '@atlas/service-kit';
 import { AtlasError } from '@atlas/shared';
 import type { FastifyRequest } from 'fastify';
-import type pg from 'pg';
 import * as repo from './repository.js';
 
 /**
@@ -43,6 +37,10 @@ import * as repo from './repository.js';
  * The issuer (tenant) registry: profiles, lifecycle and versioned configuration. Every change is
  * audited inside the same transaction (transactional outbox). Access is decided per request from
  * the caller's verified principal; row-level security backs that up in the database.
+ *
+ * This process serves issuer requests and holds the ordinary database login only. Everything that
+ * spans issuers (outbox relay, offboarding completion, the platform-wide listing) runs in
+ * issuer-platform-service, with its own credentials (D-9, ADR-042).
  */
 const meta = (request: FastifyRequest) => ({
   correlationId: request.correlationId,
@@ -68,83 +66,14 @@ const actor = (request: FastifyRequest) => ({
   displayName: request.principal!.displayName,
 });
 
-/**
- * One cycle of the offboarding job (ADR-041, F-02). Only the scan for due issuer ids is
- * cross-tenant (platform login, reason `offboarding.due-scan`). Each completion, with its audit
- * record, runs in its own transaction in that issuer's tenant scope, so it cannot change another
- * issuer, and one failure neither blocks nor rolls back the others. Completion re-checks the state
- * under a row lock, so a retry, a second instance or a cancellation in between can never complete
- * (or audit) an issuer twice. Users and memberships are not touched: they belong to
- * identity-service, and a user who belongs to other issuers keeps those memberships.
- */
-export async function completeDueOffboardings(options: {
-  pool: pg.Pool;
-  logger: {
-    info(details: object, message: string): void;
-    error(details: object, message: string): void;
-  };
-  limit?: number;
-  /** Audit writer; replaceable in tests to inject a failure. */
-  auditWriter?: Pick<AuditWriter, 'record'>;
-}): Promise<{ cycle: string; completed: string[]; failed: string[] }> {
-  const writer = options.auditWriter ?? audit;
-  const cycle = `offboarding-${randomUUID()}`;
-  const completed: string[] = [];
-  const failed: string[] = [];
-  let due: string[];
-  try {
-    due = await inPlatformScope(
-      options.pool,
-      { reason: 'offboarding.due-scan', correlationId: cycle, actor: 'issuer-service' },
-      (client) => repo.dueOffboardings(client, options.limit ?? 50),
-    );
-  } catch (error) {
-    options.logger.error({ error, cycle }, 'finding due offboardings failed; will retry');
-    return { cycle, completed, failed };
-  }
-  for (const tenantId of due) {
-    try {
-      const done = await inScope(options.pool, tenantScope(tenantId), async (client) => {
-        const result = await repo.completeOffboarding(client, tenantId);
-        if (!result) return false;
-        const { before, after } = result;
-        await writer.record(client, cycle, {
-          actor: { type: 'system', id: 'issuer-service' },
-          tenantId: after.id,
-          action: 'issuer.offboarded',
-          resource: { type: 'issuer', id: after.id, name: after.displayName },
-          outcome: 'success',
-          changes: [{ field: 'status', before: before.status, after: after.status }],
-          reason: 'Offboarding grace period ended',
-        });
-        return true;
-      });
-      // Reported only once the transaction has committed.
-      if (done) {
-        completed.push(tenantId);
-        options.logger.info({ tenantId, cycle }, 'offboarding completed');
-      }
-    } catch (error) {
-      failed.push(tenantId);
-      options.logger.error(
-        { error, tenantId, cycle },
-        'completing an offboarding failed; will retry',
-      );
-    }
-  }
-  return { cycle, completed, failed };
-}
-
 export const definition = defineService({
   name: 'issuer-service',
   version: readPackageVersion(import.meta.url),
-  dependencies: ['postgres', 'rabbitmq'],
+  // No broker and no platform login: issuer-platform-service relays the outbox (D-9, ADR-042).
+  dependencies: ['postgres'],
   configShape: {
-    OUTBOX_RELAY_INTERVAL_MS: positiveIntSchema.default(250),
     /** Offboarding grace period (ADR-041): pending, and cancellable, for this long. */
     OFFBOARDING_GRACE_PERIOD_MS: positiveIntSchema.default(7 * 24 * 3600_000),
-    /** How often due offboardings are completed. */
-    OFFBOARDING_CHECK_INTERVAL_MS: positiveIntSchema.default(60_000),
   },
   security: {
     verifyTokens: true,
@@ -159,28 +88,6 @@ export const definition = defineService({
   },
   async register(app, context) {
     const pool = context.infrastructure.postgres!.pool;
-    const publisher = new EventPublisher(context.infrastructure.rabbitmq!, 'issuer-service', {
-      logger: context.logger,
-    });
-    const relay = new OutboxRelay({
-      pool,
-      schema: 'issuer',
-      publisher,
-      logger: context.logger,
-      metrics: context.metrics,
-      intervalMs: context.config.OUTBOX_RELAY_INTERVAL_MS,
-    });
-    relay.start();
-    context.onShutdown(() => relay.stop());
-
-    // ---- Offboarding grace period (ADR-041): complete offboardings whose grace period has ended.
-    const offboardingTimer = setInterval(
-      () => void completeDueOffboardings({ pool, logger: context.logger }),
-      context.config.OFFBOARDING_CHECK_INTERVAL_MS,
-    );
-    offboardingTimer.unref();
-    context.onShutdown(async () => clearInterval(offboardingTimer));
-
     // ---------------------------------------------------------------- registry
     app.get(
       '/v1/tenants',
@@ -189,15 +96,15 @@ export const definition = defineService({
         const query = request.query as z.infer<typeof listTenantsQuerySchema>;
         // The caller sees exactly the issuers on which they hold issuer.read.
         const scope = scopeFor(request.authz!, 'issuer.read');
-        const { rows, total } = await inAuthorisedScope(
-          pool,
-          scope,
-          {
-            reason: 'issuer.platform-read',
-            correlationId: request.correlationId,
-            actor: request.principal!.userId,
-          },
-          (client) => repo.listTenants(client, query),
+        // Platform-wide listing is served by issuer-platform-service, to which the gateway sends
+        // it. This process has no login that could answer it (D-9).
+        if (scope.kind === 'all') {
+          throw new AtlasError('FORBIDDEN', {
+            detail: 'Platform-wide issuer listing is served by issuer-platform-service',
+          });
+        }
+        const { rows, total } = await inScope(pool, scope, (client) =>
+          repo.listTenants(client, query),
         );
         return {
           data: rows,

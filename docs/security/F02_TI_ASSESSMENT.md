@@ -23,8 +23,10 @@ mechanism choices still need owner ratification (D-9, D-15), G-6 and G-8 are out
 **Update, 15 December 2026.** Section 9 is the position of 14 December and is kept as history. Since
 then D-9 (ADR-042), D-15 (ADR-043), G-6 and the narrowing of P6 (ADR-041) have been implemented and
 tested, and the suites that were skipped have been run. The current position is in
-[F02_COMPLETION_REPORT.md](F02_COMPLETION_REPORT.md). G-3 now needs only the owner's ratification;
-G-8 (ADR-039 custody) is not implemented. **F-02 is not closed.**
+[F02_COMPLETION_REPORT.md](F02_COMPLETION_REPORT.md). G-3: the owner approved D-9 with
+conditions and rejected the timing approach of D-15 on 15 December; both were reworked (ADR-042,
+ADR-043). G-8 (ADR-039 custody) is not implemented, and dead letters have no tenant isolation
+([F02_DEAD_LETTER_CUSTODY.md](F02_DEAD_LETTER_CUSTODY.md)). **F-02 is not closed.**
 
 ## 0. Relation to the ROADMAP F02-Sx activities
 
@@ -34,7 +36,7 @@ implement the **ADR-039 dead-letter custody** design.
 
 This document is separate from those activities: a read-only baseline of the **tenant-isolation**
 state. It carries out no part of F02-S0. F02-S0's own progress is recorded in
-[F02_S0_RABBITMQ_DIGEST.md](F02_S0_RABBITMQ_DIGEST.md).
+`F02_S0_RABBITMQ_DIGEST.md` (F02-S0 evidence; not on this branch).
 
 **Gap in the activity plan.** None of F02-S1 to F02-S7 covers the three tables with no
 tenant-isolation control (`issuer.outbox`, `identity.outbox`, `identity.user_account`). ROADMAP
@@ -163,7 +165,7 @@ _Update 14 December: the integration tests were run against disposable infrastru
 ## 8. Recommended next activity
 
 1. _(Done 13 December 2026.)_ ROADMAP F02-S0 was authorised. Digest resolution and verification
-   are recorded in [F02_S0_RABBITMQ_DIGEST.md](F02_S0_RABBITMQ_DIGEST.md); owner approval of the pin
+   are recorded in `F02_S0_RABBITMQ_DIGEST.md` (F02-S0 evidence; not on this branch); owner approval of the pin
    is pending.
 2. **Owner:** approve, change or reject the F02-TI workstream, and decide the mechanism for each
    table (D-9). Without this, entry condition 1 cannot close, whatever happens in F02-S1 to F02-S7.

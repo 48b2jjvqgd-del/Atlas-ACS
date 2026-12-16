@@ -80,7 +80,7 @@ empty result where you expected data usually means a missing scope.
 
 Work on one issuer at a time, each in its own `inScope()` transaction. If the job must first find out which
 issuers have work, make that scan the only platform-wide step and have it return ids only.
-`completeDueOffboardings` in issuer-service is the model: a scan, then one transaction per issuer that checks
+`completeDueOffboardings` in issuer-platform-service is the model: a scan, then one transaction per issuer that checks
 the state again under a lock.
 
 ## Platform-wide scope
@@ -94,7 +94,9 @@ Use it only when the operation cannot be tied to an issuer. All of these must ch
    `database-tenant-isolation.test.ts`.
 5. For a service that has none yet: `postgresPlatformScope: true` in the service catalogue, its
    `DB_PASSWORD_<SERVICE>_PLATFORM` and `<SERVICE>_PLATFORM_DATABASE_URL` in `.env.example`, and
-   `PLATFORM_DATABASE_URL` in `compose.yaml`.
+   `PLATFORM_DATABASE_URL` in `compose.yaml`. Give the login to a process that serves no issuer request:
+   add it to `platformProcesses` in the catalogue, as `issuer-platform-service` does for issuer-service
+   (ADR-042). `scripts/compose-secrets.test.mjs` lists the holders.
 
 ```ts
 await inPlatformScope(

@@ -10,6 +10,11 @@
       "@atlas/source": "./src/service.ts",
       "types": "./dist/service.d.ts",
       "default": "./dist/service.js"
+    },
+    "./invitations": {
+      "@atlas/source": "./src/invitations.ts",
+      "types": "./dist/invitations.d.ts",
+      "default": "./dist/invitations.js"
     }
   },
   "scripts": {

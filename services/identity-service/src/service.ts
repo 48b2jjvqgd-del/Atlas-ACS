@@ -41,6 +41,7 @@ import type { FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { createKeycloakAdmin, splitName, type IdentityProviderAdmin } from './identity-provider.js';
 import { startIdpEventIngestion } from './idp-events.js';
+import * as invitations from './invitations.js';
 import * as repo from './repository.js';
 
 /**
@@ -54,26 +55,6 @@ const meta = (request: FastifyRequest) => ({
   correlationId: request.correlationId,
   apiVersion: 'v1',
 });
-
-/**
- * Runs `work` and settles no sooner than `minimumMs` after it started, with its result or its
- * error (D-15: outcome-independent timing for issuer invitations).
- */
-async function withMinimumDuration<T>(minimumMs: number, work: () => Promise<T>): Promise<T> {
-  const started = performance.now();
-  const settle = async () => {
-    const remaining = minimumMs - (performance.now() - started);
-    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
-  };
-  try {
-    const result = await work();
-    await settle();
-    return result;
-  } catch (error) {
-    await settle();
-    throw error;
-  }
-}
 
 /** The calling service, or the signed-in user, for the platform access log (D-9). */
 const callerOf = (request: FastifyRequest) =>
@@ -105,12 +86,8 @@ const configShape = {
   /** How often to ingest failed sign-ins from the provider; 0 disables. */
   IDP_EVENT_POLL_INTERVAL_MS: z.coerce.number().int().min(0).default(30_000),
   OUTBOX_RELAY_INTERVAL_MS: positiveIntSchema.default(250),
-  /**
-   * D-15: an issuer invitation answers no sooner than this after the request arrived, whatever the
-   * outcome, so that the identity-provider round trip made only for a new account does not reveal
-   * whether the email already had one. Must exceed the provider's usual latency to be effective.
-   */
-  INVITATION_MIN_RESPONSE_MS: z.coerce.number().int().min(0).max(10_000).default(1500),
+  /** How often accepted issuer invitations are processed (D-15, ADR-043). */
+  INVITATION_INTERVAL_MS: positiveIntSchema.default(1_000),
 };
 
 function localPrincipals(context: {
@@ -208,6 +185,16 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         context.onShutdown(stop);
       }
 
+      context.onShutdown(
+        invitations.startInvitationWorker({
+          pool,
+          idp,
+          logger,
+          tenantAcceptsUsers,
+          intervalMs: config.INVITATION_INTERVAL_MS,
+        }),
+      );
+
       const actorId = (request: FastifyRequest) => request.principal!.userId;
       const actorOf = (request: FastifyRequest) => ({
         type: 'user' as const,
@@ -299,7 +286,12 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
           config: {
             access: {
               kind: 'service',
-              callers: ['api-gateway', 'issuer-service', 'audit-service'],
+              callers: [
+                'api-gateway',
+                'issuer-service',
+                'issuer-platform-service',
+                'audit-service',
+              ],
             },
           },
         },
@@ -521,7 +513,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
                 'Changing this user',
               );
             }
-            const { id, created: invited } = await ensureLocalUser(client, body, true);
+            const { id, created: invited } = await ensureLocalUser(client, body);
             const row = await readUser(client, id);
             const before = await repo.platformRolesOf(client, row.id);
             const roles = [...new Set([...before, ...body.roles])].sort();
@@ -717,8 +709,13 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         async (request) => {
           const { tenantId } = request.params as z.infer<typeof tenantParamsSchema>;
           return {
-            data: await inScope(pool, tenantScope(tenantId), (client) =>
-              repo.listTenantUsers(client, tenantId),
+            data: await inScope(pool, tenantScope(tenantId), async (client) =>
+              [
+                ...(await repo.listTenantUsers(client, tenantId)),
+                ...(await invitations.listOpen(client, tenantId)),
+              ].sort(
+                (a, b) => a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id),
+              ),
             ),
             meta: meta(request),
           };
@@ -736,75 +733,73 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         async (request, reply) => {
           const { tenantId } = request.params as z.infer<typeof tenantParamsSchema>;
           const body = request.body as z.infer<typeof inviteUserBodySchema>;
-          // D-15 (ADR-043): the response, its status, the audit record and the time taken are the
-          // same whether the email is new, already has an account with another issuer or the
-          // platform, or belongs to a disabled account. Only platform operators can tell them
-          // apart (platform views, and the log line below).
-          return withMinimumDuration(config.INVITATION_MIN_RESPONSE_MS, async () => {
-            await assertTenantAcceptsUsers(tenantId, request.correlationId);
-            const { user, existingAccount } = await inScope(
-              pool,
-              tenantScope(tenantId),
-              async (client) => {
-                await assertRolesHaveScope(client, body.roles, 'tenant');
-                // A user of another issuer is not visible in this tenant context (F-02); the
-                // declared lookup gives only an id, which never reaches the response (D-15).
-                const existing = await repo.lookupUserByEmail(client, body.email);
-                if (existing === actorId(request)) {
-                  await denyEscalation(
-                    request,
-                    'self-change',
-                    'You cannot change your own roles',
-                    tenantId,
-                  );
-                }
-                const { id, created } = await ensureLocalUser(client, body, false);
-                const before = await repo.tenantRolesOf(client, id, tenantId);
-                const roles = [...new Set([...before, ...body.roles])].sort();
-                await repo.replaceTenantRoles(client, id, tenantId, roles, actorId(request));
-                // Visible in this tenant context only now that it has a membership here.
-                const member = await repo.findTenantUser(client, tenantId, id);
-                if (!member) throw new Error('an invited user must be visible to its issuer');
-                const actor = {
-                  type: 'user' as const,
-                  id: actorId(request),
-                  displayName: request.principal!.displayName,
-                };
-                // Recorded whenever the person joins this issuer, new account or not (D-15).
-                if (before.length === 0) {
-                  await audit.record(client, request.correlationId, {
-                    actor,
-                    tenantId,
-                    action: 'user.invited',
-                    resource: { type: 'user', id, name: body.email },
-                    outcome: 'success',
-                    changes: [{ field: 'email', before: null, after: body.email }],
-                    metadata: { userType: 'issuer' },
-                  });
-                }
-                await audit.record(client, request.correlationId, {
-                  actor,
-                  tenantId,
-                  action: 'user.tenant-roles.changed',
-                  resource: { type: 'user', id, name: body.email },
-                  outcome: 'success',
-                  changes: [
-                    { field: 'roles', before: before.join(' ') || null, after: roles.join(' ') },
-                  ],
-                });
-                return { user: member, existingAccount: !created };
-              },
+          // D-15 (ADR-043): accepted, not carried out. This handler never looks the account up, and
+          // the answer repeats only what the caller sent, so it is the same for every email.
+          if (body.email === request.principal!.email) {
+            await denyEscalation(
+              request,
+              'self-change',
+              'You cannot change your own roles',
+              tenantId,
             );
-            if (existingAccount) {
-              // Operator diagnostics only; never part of the response (ids, no email).
-              logger.info(
-                { userId: user.id, tenantId, correlationId: request.correlationId },
-                'issuer invitation added an existing account',
-              );
+          }
+          if (!(await tenantAcceptsUsers(tenantId, request.correlationId))) {
+            throw new AtlasError('CONFLICT', {
+              detail: 'Users cannot be added to an offboarded issuer',
+            });
+          }
+          const requested = [...new Set(body.roles)].sort();
+          await inScope(pool, tenantScope(tenantId), async (client) => {
+            await assertRolesHaveScope(client, requested, 'tenant');
+            // Someone this issuer already sees as a member: nothing to find out, add the roles.
+            const member = await repo.findTenantUserByEmail(client, tenantId, body.email);
+            let id: string;
+            let before: string[];
+            let after: string[];
+            if (member) {
+              id = member.id;
+              before = member.roles;
+              after = [...new Set([...before, ...requested])].sort();
+              await repo.replaceTenantRoles(client, id, tenantId, after, actorId(request));
+            } else {
+              ({ id, before, after } = await invitations.accept(client, {
+                tenantId,
+                email: body.email,
+                displayName: body.displayName,
+                roles: requested,
+                invitedBy: actorId(request),
+                correlationId: request.correlationId,
+              }));
             }
-            reply.status(201);
-            return { data: user, meta: meta(request) };
+            // Audited when the issuer asks, never when the worker finishes: the time between the
+            // two would tell a new account from an existing one.
+            if (before.length === 0) {
+              await audit.record(client, request.correlationId, {
+                actor: actorOf(request),
+                tenantId,
+                action: 'user.invited',
+                resource: { type: 'user', id, name: body.email },
+                outcome: 'success',
+                changes: [{ field: 'email', before: null, after: body.email }],
+                metadata: { userType: 'issuer' },
+              });
+            }
+            await audit.record(client, request.correlationId, {
+              actor: actorOf(request),
+              tenantId,
+              action: 'user.tenant-roles.changed',
+              resource: { type: 'user', id, name: body.email },
+              outcome: 'success',
+              changes: [
+                { field: 'roles', before: before.join(' ') || null, after: after.join(' ') },
+              ],
+            });
           });
+          reply.status(202);
+          return {
+            data: { status: 'accepted' as const, email: body.email, roles: requested },
+            meta: meta(request),
+          };
         },
       );
 
@@ -828,12 +823,28 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
             throw new AtlasError('CONFLICT', { detail: 'You cannot change your own roles' });
           }
           const result = await inScope(pool, tenantScope(tenantId), async (client) => {
-            const user = await repo.findUser(client, userId);
-            const before = user ? await repo.tenantRolesOf(client, userId, tenantId) : [];
-            if (!user || before.length === 0) throw new AtlasError('NOT_FOUND');
-            await assertRolesHaveScope(client, roles, 'tenant');
             const after = [...new Set(roles)].sort();
-            await repo.replaceTenantRoles(client, userId, tenantId, after, actorId(request));
+            // The id of an invitation, until the person signs in; then the id of the user.
+            const invitation = await invitations.find(client, tenantId, userId);
+            const listed = await repo.findTenantUser(client, tenantId, userId);
+            if (!invitation && !listed) throw new AtlasError('NOT_FOUND');
+            await refuseOwnInvitation(request, invitation, tenantId);
+            await assertRolesHaveScope(client, roles, 'tenant');
+            const before = invitation?.roles ?? listed!.roles;
+            const email = invitation?.email ?? listed!.email;
+            const changedInvitation = invitation
+              ? await invitations.changeRoles(
+                  client,
+                  invitation,
+                  after,
+                  actorId(request),
+                  request.correlationId,
+                )
+              : undefined;
+            if (!invitation) {
+              await repo.replaceTenantRoles(client, userId, tenantId, after, actorId(request));
+              await invitations.closeFor(client, tenantId, userId);
+            }
             await audit.record(client, request.correlationId, {
               actor: {
                 type: 'user',
@@ -842,13 +853,14 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
               },
               tenantId,
               action: 'user.tenant-roles.changed',
-              resource: { type: 'user', id: userId, name: user.email },
+              resource: { type: 'user', id: userId, name: email },
               outcome: 'success',
               changes: [{ field: 'roles', before: before.join(' '), after: after.join(' ') }],
             });
             // As this issuer sees the member (D-15).
-            const member = await repo.findTenantUser(client, tenantId, userId);
-            return member!;
+            return changedInvitation
+              ? invitations.invitationView(changedInvitation)
+              : (await repo.findTenantUser(client, tenantId, userId))!;
           });
           return { data: result, meta: meta(request) };
         },
@@ -870,10 +882,18 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
             });
           }
           await inScope(pool, tenantScope(tenantId), async (client) => {
-            const user = await repo.findUser(client, userId);
-            const before = user ? await repo.tenantRolesOf(client, userId, tenantId) : [];
-            if (!user || before.length === 0) throw new AtlasError('NOT_FOUND');
-            await repo.replaceTenantRoles(client, userId, tenantId, [], actorId(request));
+            const invitation = await invitations.find(client, tenantId, userId);
+            const listed = await repo.findTenantUser(client, tenantId, userId);
+            if (!invitation && !listed) throw new AtlasError('NOT_FOUND');
+            await refuseOwnInvitation(request, invitation, tenantId);
+            const before = invitation?.roles ?? listed!.roles;
+            const email = invitation?.email ?? listed!.email;
+            if (invitation) {
+              await invitations.withdraw(client, invitation);
+            } else {
+              await repo.replaceTenantRoles(client, userId, tenantId, [], actorId(request));
+              await invitations.closeFor(client, tenantId, userId);
+            }
             await audit.record(client, request.correlationId, {
               actor: {
                 type: 'user',
@@ -882,7 +902,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
               },
               tenantId,
               action: 'user.tenant-membership.removed',
-              resource: { type: 'user', id: userId, name: user.email },
+              resource: { type: 'user', id: userId, name: email },
               outcome: 'success',
               changes: [{ field: 'roles', before: before.join(' '), after: null }],
             });
@@ -892,6 +912,22 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
       );
 
       // ---------------------------------------------------------- helpers
+      /** The caller may be invited here too, under an id that is not their user id. */
+      async function refuseOwnInvitation(
+        request: FastifyRequest,
+        invitation: invitations.Invitation | undefined,
+        tenantId: string,
+      ) {
+        if (invitation?.email === request.principal!.email) {
+          await denyEscalation(
+            request,
+            'self-change',
+            'You cannot change your own access',
+            tenantId,
+          );
+        }
+      }
+
       async function assertRolesHaveScope(
         client: PoolClient,
         roles: readonly string[],
@@ -907,17 +943,15 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         }
       }
 
+      /** Finds or creates the account for a platform invitation (issuers: invitations.ts). */
       async function ensureLocalUser(
         client: PoolClient,
         body: z.infer<typeof inviteUserBodySchema>,
-        platform: boolean,
       ) {
         const existing = await repo.lookupUserByEmail(client, body.email);
         if (existing) {
-          // Only platform administrators, who see every account, are told that it is disabled.
-          // An issuer's invitation still adds the membership, and the account stays disabled
-          // until a platform administrator enables it (D-15).
-          if (platform && (await repo.findUser(client, existing))?.status === 'disabled') {
+          // Platform administrators see every account, so they are told. An issuer is not (D-15).
+          if ((await repo.findUser(client, existing))?.status === 'disabled') {
             throw new AtlasError('CONFLICT', {
               detail: 'This account is disabled; enable it first',
             });
@@ -929,7 +963,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
           subject = await idp.ensureUser({
             email: body.email,
             ...splitName(body.displayName),
-            requireMfa: platform,
+            requireMfa: true,
           });
         }
         const id = await repo.insertUser(client, {
@@ -938,7 +972,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
           subject,
         });
         if (idp && subject) {
-          const sent = await idp.sendInvitation(subject, platform);
+          const sent = await idp.sendInvitation(subject, true);
           if (!sent) logger.warn({ userId: id }, 'invitation email could not be sent');
         }
         return { id, created: true };
@@ -951,17 +985,13 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         return row;
       }
 
-      /** The issuer must exist and not be offboarded (asked of its owner, issuer-service). */
-      async function assertTenantAcceptsUsers(tenantId: string, correlationId: string) {
+      /** Whether the issuer exists and is not offboarded (asked of its owner, issuer-service). */
+      async function tenantAcceptsUsers(tenantId: string, correlationId: string) {
         const response = await issuer.get(`/v1/internal/tenants/${tenantId}`, {
           correlationId,
           schema: successEnvelope(tenantSummarySchema),
         });
-        if (response.body.data.status === 'offboarded') {
-          throw new AtlasError('CONFLICT', {
-            detail: 'Users cannot be added to an offboarded issuer',
-          });
-        }
+        return response.body.data.status !== 'offboarded';
       }
     },
   });

@@ -17,7 +17,7 @@ import { syntheticEmailSchema } from '../../synthetic.js';
  *   PUT  /v1/identity/platform-users/{userId}/roles         set platform roles        platform.users.manage
  *   POST /v1/identity/users/{userId}/status                 enable / disable a user   (see service)
  *   GET  /v1/tenants/{tenantId}/users                       issuer users              issuer.users.read
- *   POST /v1/tenants/{tenantId}/users                       invite / add issuer user  issuer.users.manage
+ *   POST /v1/tenants/{tenantId}/users                       invite (202, see below)   issuer.users.manage
  *   PUT  /v1/tenants/{tenantId}/users/{userId}/roles        set issuer roles          issuer.users.manage
  *   DELETE /v1/tenants/{tenantId}/users/{userId}            remove from issuer        issuer.users.manage
  *
@@ -87,7 +87,8 @@ export const listPlatformUsersResponseSchema = successEnvelope(z.array(platformU
  * an issuer cannot learn anything about the account from before it joined. Until the person
  * signs in after joining, `displayName` is the email address, `status` is `invited` and
  * `lastSignInAt` is null, whether the account is new, exists elsewhere, or is disabled.
- * `createdAt` is when the membership began. Platform views (`platformUserSchema`) are unchanged.
+ * `createdAt` is when the issuer invited them. Until then `id` is the id of the invitation, usable
+ * in the issuer user routes; afterwards it is the id of the user. Platform views (`platformUserSchema`) are unchanged.
  */
 export const tenantUserSchema = userSummarySchema.extend({
   tenantId: tenantIdSchema,
@@ -95,6 +96,19 @@ export const tenantUserSchema = userSummarySchema.extend({
 });
 export type TenantUser = z.infer<typeof tenantUserSchema>;
 export const listTenantUsersResponseSchema = successEnvelope(z.array(tenantUserSchema));
+
+/**
+ * Answer to an issuer invitation (D-15, ADR-043), always `202`: the request was accepted and will be
+ * processed. It repeats what the caller sent and says nothing about an account. Repeating the
+ * request is safe: it adds the roles to the same invitation.
+ */
+export const invitationAcceptedSchema = z.object({
+  status: z.literal('accepted'),
+  email: z.email(),
+  roles: z.array(roleKeySchema),
+});
+export type InvitationAccepted = z.infer<typeof invitationAcceptedSchema>;
+export const invitationAcceptedResponseSchema = successEnvelope(invitationAcceptedSchema);
 
 // Stage 1A: invitations accept reserved synthetic domains only (see synthetic.ts).
 const emailInput = syntheticEmailSchema;

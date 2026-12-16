@@ -107,7 +107,7 @@ describe('loadServiceConfig', () => {
       const platformFile = join(directory, 'platform-database-url');
       writeFileSync(platformFile, 'postgres://atlas_p:pw2@localhost:5432/atlas\n');
       const config = loadServiceConfig(
-        'issuer-service',
+        'identity-service',
         ['postgres'],
         {},
         { DATABASE_URL_FILE: file, PLATFORM_DATABASE_URL_FILE: platformFile },
@@ -133,9 +133,44 @@ describe('loadServiceConfig', () => {
     const url = 'postgres://atlas:pw@localhost:5432/atlas';
     it('is required for a service the catalogue entitles to platform-wide scope', () => {
       const error = configError(() =>
-        loadServiceConfig('issuer-service', ['postgres'], {}, { DATABASE_URL: url }),
+        loadServiceConfig('identity-service', ['postgres'], {}, { DATABASE_URL: url }),
       );
       expect(error.issues.map((issue) => issue.key)).toContain('PLATFORM_DATABASE_URL');
+    });
+
+    it('is refused by a service whose platform process holds it, and not echoed', () => {
+      expect(
+        loadServiceConfig('issuer-service', ['postgres'], {}, { DATABASE_URL: url }).DATABASE_URL,
+      ).toBe(url);
+      const platformUrl = 'postgres://atlas_p:LeakyPlatformPw@localhost:5432/atlas';
+      const file = join(mkdtempSync(join(tmpdir(), 'atlas-config-')), 'platform-url');
+      writeFileSync(file, platformUrl);
+      for (const given of [
+        { PLATFORM_DATABASE_URL: platformUrl },
+        { PLATFORM_DATABASE_URL_FILE: file },
+      ]) {
+        const error = configError(() =>
+          loadServiceConfig('issuer-service', ['postgres'], {}, { DATABASE_URL: url, ...given }),
+        );
+        expect(error.issues.map((issue) => issue.key)).toEqual(['PLATFORM_DATABASE_URL']);
+        expect(JSON.stringify(error.issues) + error.message).not.toContain('LeakyPlatformPw');
+      }
+      rmSync(join(file, '..'), { recursive: true, force: true });
+    });
+
+    it('is the only database login of a platform process', () => {
+      const error = configError(() =>
+        loadServiceConfig('issuer-platform-service', ['postgres'], {}, { DATABASE_URL: url }),
+      );
+      expect(error.issues.map((issue) => issue.key)).toEqual(['PLATFORM_DATABASE_URL']);
+      const config = loadServiceConfig(
+        'issuer-platform-service',
+        ['postgres'],
+        {},
+        { PLATFORM_DATABASE_URL: url },
+      );
+      expect(config).toMatchObject({ PLATFORM_DATABASE_URL: url });
+      expect(config.DATABASE_URL).toBeUndefined();
     });
 
     it('is never handed to a service the catalogue does not entitle', () => {

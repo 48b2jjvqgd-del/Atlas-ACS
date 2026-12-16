@@ -85,6 +85,7 @@ export const platformReasons = [
   'issuer.platform-read',
   'principal.resolve',
   'idp.event-sync',
+  'invitation.due-scan',
   'identity.platform-administration',
   'identity.account-status',
   'audit.append',
@@ -123,6 +124,18 @@ export async function inScope<T>(
       [tenantIds],
     ),
   );
+}
+
+/** Whether this process holds the platform login (D-9). A request process may not. */
+export function holdsPlatformLogin(pool: pg.Pool): boolean {
+  return platformPools.has(pool);
+}
+
+/** Schema whose context functions a pool uses; throws (fails closed) if there is none. */
+export function contextSchemaOf(pool: pg.Pool): string {
+  const schema = contextSchemas.get(pool);
+  if (!schema) throw new Error('pool has no tenant-context schema (bindTenantContext)');
+  return schema;
 }
 
 /** The platform pool bound to a service's ordinary pool; throws (fails closed) if there is none. */

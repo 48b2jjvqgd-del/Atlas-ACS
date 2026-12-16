@@ -201,7 +201,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, service) (rate(atlas_http_request_duration_seconds_bucket{service=~\"api-gateway|issuer-service|identity-service|audit-service\",route!~\"/health.*|/metrics\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, service) (rate(atlas_http_request_duration_seconds_bucket{service=~\"api-gateway|issuer-service|issuer-platform-service|identity-service|audit-service\",route!~\"/health.*|/metrics\"}[5m])))",
           "legendFormat": "{{service}}",
           "datasource": {
             "type": "prometheus",

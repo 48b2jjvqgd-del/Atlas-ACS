@@ -10,6 +10,7 @@ import { z } from '@atlas/schemas';
  * `postgresPlatformScope`: the service declares platform-wide (cross-tenant) database scope, so it
  * gets a second, separate platform login (PLATFORM_DATABASE_URL) besides its ordinary one (D-9,
  * ADR-042). Every reason it may do so for is catalogued in its schema's platform_access_reason.
+ * For a service in `platformProcesses` that login is held by a separate process, not the service.
  */
 export const serviceCatalog = {
   'api-gateway': {
@@ -103,9 +104,37 @@ export const serviceCatalog = {
     summary: 'Tamper-evident audit trail of configuration changes and decisions.',
     dataStores: { postgresSchema: 'audit', postgresPlatformScope: true, valkeyPrefix: null },
   },
+  // Holds issuer-service's platform login (see platformProcesses). Owns no schema of its own.
+  'issuer-platform-service': {
+    port: 4013,
+    domain: 'platform',
+    summary: 'Platform-wide issuer work: outbox relay, offboarding completion, issuer listing.',
+    dataStores: { postgresSchema: null, postgresPlatformScope: false, valkeyPrefix: null },
+  },
 } as const;
 
 export type ServiceName = keyof typeof serviceCatalog;
+
+/**
+ * Privileged processes (D-9, ADR-042): process → the service whose schema and platform database
+ * login it uses. The service itself then has its ordinary login only, and refuses to start when it
+ * is given the platform one, so a compromised request handler has no privileged credential to
+ * steal. The process has its own service identity; the identity provider lets only api-gateway
+ * obtain a token for it.
+ */
+export const platformProcesses = {
+  'issuer-platform-service': 'issuer-service',
+} as const satisfies Partial<Record<ServiceName, ServiceName>>;
+
+/** The service a privileged process works for, or undefined for an ordinary service. */
+export function platformProcessOwner(service: ServiceName): ServiceName | undefined {
+  return (platformProcesses as Partial<Record<ServiceName, ServiceName>>)[service];
+}
+
+/** True when the service's platform login is held by a separate process. */
+export function hasPlatformProcess(service: ServiceName): boolean {
+  return (Object.values(platformProcesses) as ServiceName[]).includes(service);
+}
 
 export const serviceNames = Object.keys(serviceCatalog) as [ServiceName, ...ServiceName[]];
 

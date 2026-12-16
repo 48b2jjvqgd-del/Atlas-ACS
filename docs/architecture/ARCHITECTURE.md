@@ -36,6 +36,7 @@ flowchart LR
 
   subgraph Platform["Platform services"]
     ISS[issuer-service]
+    ISP[issuer-platform-service]
     CARD[cardholder-service]
     IDN[identity-service]
   end
@@ -60,13 +61,13 @@ flowchart LR
   CHAL --> CARD
 
   PORTAL -->|/api| GW
-  GW --> ISS & IDN & REP & AUD
+  GW --> ISS & ISP & IDN & REP & AUD
   IDN -.-> KC
 
-  CORE & ISS & CHAL -. publish .-> MQ
+  CORE & ISP & CHAL -. publish .-> MQ
   MQ -. consume .-> AUD & REP
 
-  CORE & FRAUD & COMP & CHAL & ISS & CARD & IDN & REP & AUD --- PG
+  CORE & FRAUD & COMP & CHAL & ISS & ISP & CARD & IDN & REP & AUD --- PG
   CORE & CHAL --- RD
 ```
 
@@ -110,28 +111,29 @@ Services make every authorisation decision. The database then enforces, independ
 tenant row visibility (RLS), the permission-scope rules and read-only system roles, synthetic-only
 records, append-only audit and immutable configuration versions. The database guarantees hold against
 query mistakes and SQL injection within a request; they do not hold against a fully compromised service
-process using its own credentials, except where noted (SECURITY_MODEL.md, "Tenant isolation"). Tenant
-row visibility is enforced on four tables only (`issuer.tenant`, `issuer.tenant_configuration`,
-`identity.tenant_role_assignment`, `audit.audit_record`); the outboxes and `identity.user_account` hold
-tenant-attributable data without RLS (remediation before Stage 1B).
+process using its own credentials, except where noted (SECURITY_MODEL.md, "Tenant isolation"). With the
+F-02 change, tenant row visibility covers every table that holds tenant data, including the outboxes and
+`identity.user_account`; on `main` those three still have no RLS. Dead letters in RabbitMQ are not
+isolated by issuer ([finding](../security/F02_DEAD_LETTER_CUSTODY.md)).
 
 ## Services and responsibilities
 
-| Service              | Domain         | Responsibility (target)                                                                       | Owns                                                          |
-| -------------------- | -------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `api-gateway`        | edge           | Portal backend-for-frontend: OIDC sign-in, sessions, CSRF, rate limiting, routing to services | Valkey prefix `atlas:api-gateway:` (sessions, limits, outbox) |
-| `acs-core`           | authentication | Orchestrates the 3DS transaction lifecycle; scheme-agnostic                                   | `acs` schema, Valkey `atlas:acs-core:`                        |
-| `protocol`           | authentication | EMV 3DS message parsing/validation, version negotiation; stateless                            | —                                                             |
-| `visa-adapter`       | scheme         | Visa Secure specifics and DS connectivity                                                     | —                                                             |
-| `mastercard-adapter` | scheme         | Mastercard Identity Check specifics and DS connectivity                                       | —                                                             |
-| `fraud-engine`       | risk           | Issuer-configurable rules; risk assessment                                                    | `fraud` schema                                                |
-| `compliance-engine`  | risk           | SCA exemptions, scheme/regulatory checks                                                      | `compliance` schema                                           |
-| `challenge-engine`   | authentication | Challenge sessions; authentication-method providers                                           | `challenge` schema, Valkey `atlas:challenge-engine:`          |
-| `issuer-service`     | platform       | Tenant (issuer) registry and issuer configuration                                             | `issuer` schema                                               |
-| `cardholder-service` | platform       | Cardholder enrolment and registered methods                                                   | `cardholder` schema                                           |
-| `identity-service`   | platform       | Portal users, roles, permissions; OIDC integration                                            | `identity` schema                                             |
-| `reporting-service`  | insight        | Read-optimised projections from events                                                        | `reporting` schema                                            |
-| `audit-service`      | insight        | Append-only, tamper-evident audit trail                                                       | `audit` schema                                                |
+| Service                   | Domain         | Responsibility (target)                                                                        | Owns                                                          |
+| ------------------------- | -------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `api-gateway`             | edge           | Portal backend-for-frontend: OIDC sign-in, sessions, CSRF, rate limiting, routing to services  | Valkey prefix `atlas:api-gateway:` (sessions, limits, outbox) |
+| `acs-core`                | authentication | Orchestrates the 3DS transaction lifecycle; scheme-agnostic                                    | `acs` schema, Valkey `atlas:acs-core:`                        |
+| `protocol`                | authentication | EMV 3DS message parsing/validation, version negotiation; stateless                             | —                                                             |
+| `visa-adapter`            | scheme         | Visa Secure specifics and DS connectivity                                                      | —                                                             |
+| `mastercard-adapter`      | scheme         | Mastercard Identity Check specifics and DS connectivity                                        | —                                                             |
+| `fraud-engine`            | risk           | Issuer-configurable rules; risk assessment                                                     | `fraud` schema                                                |
+| `compliance-engine`       | risk           | SCA exemptions, scheme/regulatory checks                                                       | `compliance` schema                                           |
+| `challenge-engine`        | authentication | Challenge sessions; authentication-method providers                                            | `challenge` schema, Valkey `atlas:challenge-engine:`          |
+| `issuer-service`          | platform       | Tenant (issuer) registry and issuer configuration                                              | `issuer` schema                                               |
+| `issuer-platform-service` | platform       | Platform-wide issuer work: event relay, offboarding completion, platform issuer list (ADR-042) | — (issuer-service's platform login)                           |
+| `cardholder-service`      | platform       | Cardholder enrolment and registered methods                                                    | `cardholder` schema                                           |
+| `identity-service`        | platform       | Portal users, roles, permissions; OIDC integration                                             | `identity` schema                                             |
+| `reporting-service`       | insight        | Read-optimised projections from events                                                         | `reporting` schema                                            |
+| `audit-service`           | insight        | Append-only, tamper-evident audit trail                                                        | `audit` schema                                                |
 
 The service catalogue in [`packages/contracts/src/services.ts`](../../packages/contracts/src/services.ts) is
 the single source of truth for names, default ports and owned data stores; a unit test asserts that no

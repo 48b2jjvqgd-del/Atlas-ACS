@@ -183,7 +183,8 @@ while every other environment runs with both enforced.
    `identity.user_account` (visible only through a membership in a declared tenant; a user created
    in a tenant context must hold a membership there when the transaction commits; changes need
    platform-wide scope; one declared cross-tenant lookup, `identity.user_directory_lookup`, returns
-   only the id for one exact email) and to the platform-only tables
+   only the id for one exact email), to `identity.user_invitation` (a tenant policy) and to the
+   platform-only tables
    `identity.platform_role_assignment` and `identity.idp_event_cursor`. Platform-wide scope is a
    separate capability with its own database login (D-9, ADR-042), and issuer invitations do not
    disclose whether an account exists (D-15, ADR-043).
@@ -208,7 +209,7 @@ injected expression could widen a tenant-scoped transaction to every tenant. Now
 | One service reading or writing another service's schema or context                                              | Yes                                             | No `USAGE` on other schemas; functions revoked from `PUBLIC`                                                                                                                                                                                                                               |
 | SQL injection inside a request already running platform-wide (platform administrator, relay)                    | No                                              | That transaction legitimately sees every tenant. It runs on the platform login and is recorded (D-9)                                                                                                                                                                                       |
 | SQL injection, or a defect, on a service's ordinary login that tries to start its own platform-wide transaction | Yes, with the F-02 remediation (D-9)            | `begin_tenant_context` refuses `all`; only the platform login may execute `begin_platform_context`                                                                                                                                                                                         |
-| A compromised service process using its own database credentials                                                | **No**                                          | issuer-, identity- and audit-service hold both logins, so a compromised process can use the platform login; and any service can declare any tenant list. The declaration is recorded, but not prevented                                                                                    |
+| A compromised service process using its own database credentials                                                | **No**                                          | Any service can declare any tenant list in its own schema. identity- and audit-service also hold their platform login in the same process. issuer-service does not: that login belongs to issuer-platform-service (ADR-042)                                                                |
 
 Two further rows complete the picture:
 
@@ -223,16 +224,16 @@ All three implementations (`issuer`, `identity`, `audit`; migrations `*_tenant-c
 are identical in structure and are exercised with each service's own credentials by
 `database-security.test.ts`:
 
-| Property                                                      | Result                                                                                                                                                                 |
-| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Service roles cannot read or modify the context tables        | Confirmed for all three roles: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` are refused; the accessors return only the caller's own current context              |
-| Service roles cannot call another service's context functions | Confirmed: no `USAGE` on other schemas, and `EXECUTE` revoked from `PUBLIC`                                                                                            |
-| The context cannot be re-declared within a transaction        | Confirmed, including from an injected expression inside a statement and from inside a savepoint; `ROLLBACK TO SAVEPOINT` leaves it in place                            |
-| The context is tied to the backend and the transaction        | Confirmed: keyed on `pg_backend_pid()` and the top-level transaction id (`xid8`, 64-bit, never reused); concurrent connections see only their own                      |
-| Pooled connections cannot leak context between requests       | Confirmed after `COMMIT`, `ROLLBACK` and implicit single-statement transactions, and through the service pool used by `inScope()`                                      |
-| Session settings (`set_config`, `SET`) affect visibility      | No: no policy reads a setting (`migrations.test.ts` checks every policy)                                                                                               |
-| A service's ordinary login can declare platform-wide scope    | No, since D-9: `begin_tenant_context` refuses `all` and `begin_platform_context` is not executable by it (`database-tenant-isolation.test.ts`, every login and schema) |
-| A compromised service can declare arbitrary tenant ids        | **Yes.** Any syntactically valid tenant list, including other or non-existent tenants; and platform-wide scope where the process also holds a platform login           |
+| Property                                                      | Result                                                                                                                                                                                                       |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Service roles cannot read or modify the context tables        | Confirmed for all three roles: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` are refused; the accessors return only the caller's own current context                                                    |
+| Service roles cannot call another service's context functions | Confirmed: no `USAGE` on other schemas, and `EXECUTE` revoked from `PUBLIC`                                                                                                                                  |
+| The context cannot be re-declared within a transaction        | Confirmed, including from an injected expression inside a statement and from inside a savepoint; `ROLLBACK TO SAVEPOINT` leaves it in place                                                                  |
+| The context is tied to the backend and the transaction        | Confirmed: keyed on `pg_backend_pid()` and the top-level transaction id (`xid8`, 64-bit, never reused); concurrent connections see only their own                                                            |
+| Pooled connections cannot leak context between requests       | Confirmed after `COMMIT`, `ROLLBACK` and implicit single-statement transactions, and through the service pool used by `inScope()`                                                                            |
+| Session settings (`set_config`, `SET`) affect visibility      | No: no policy reads a setting (`migrations.test.ts` checks every policy)                                                                                                                                     |
+| A service's ordinary login can declare platform-wide scope    | No, since D-9: `begin_tenant_context` refuses `all` and `begin_platform_context` is not executable by it (`database-tenant-isolation.test.ts`, every login and schema)                                       |
+| A compromised service can declare arbitrary tenant ids        | **Yes.** Any syntactically valid tenant list, including other or non-existent tenants; and platform-wide scope where the process also holds a platform login (identity-, audit- and issuer-platform-service) |
 
 ### Privileged-access register (D-9)
 
@@ -246,18 +247,19 @@ here is therefore part of adding a privileged path, and needs a security review.
 "Routine" reasons are logged as hourly aggregates per login, connection and reason; the others get
 one row per declaration.
 
-| ID  | Reason                             | Schemas          | Routine | Call sites                                    | Why platform-wide scope is needed                                                                                                    |
-| --- | ---------------------------------- | ---------------- | ------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| P1  | `outbox.relay`                     | issuer, identity | yes     | `packages/service-kit/src/data/outbox.ts`     | One relay publishes the events of every issuer and of the platform, in insertion order                                               |
-| P2  | `denial.platform-chain`            | issuer, identity | yes     | `packages/service-kit/src/audit.ts`           | A refused request that belongs to no issuer is recorded on the platform chain. Entries with an issuer use that issuer's tenant scope |
-| P3a | `audit.append`                     | audit            | yes     | `services/audit-service/src/service.ts`       | The consumer appends to the chain of whichever issuer an event names, and to the platform chain                                      |
-| P3b | `audit.platform-read`              | audit            | no      | `services/audit-service/src/service.ts`       | Platform audit search and verification, for holders of the platform-wide permission                                                  |
-| P4a | `principal.resolve`                | identity         | yes     | `services/identity-service/src/service.ts`    | A person's issuers are not known until their memberships have been read                                                              |
-| P4b | `identity.platform-administration` | identity         | no      | `services/identity-service/src/service.ts`    | Platform roles and platform users belong to no issuer                                                                                |
-| P4c | `identity.account-status`          | identity         | no      | `services/identity-service/src/service.ts`    | Authorising the change needs the target's memberships in every issuer                                                                |
-| P5  | `idp.event-sync`                   | identity         | yes     | `services/identity-service/src/idp-events.ts` | Identity-provider events name a subject, not an issuer                                                                               |
-| P6  | `offboarding.due-scan`             | issuer           | yes     | `services/issuer-service/src/service.ts`      | Finds the ids of due issuers only. Each completion runs in that issuer's tenant scope (ADR-041)                                      |
-| P7  | `issuer.platform-read`             | issuer           | no      | `services/issuer-service/src/service.ts`      | Lists issuers for holders of the platform-wide permission                                                                            |
+| ID  | Reason                             | Schemas          | Routine | Call sites                                        | Why platform-wide scope is needed                                                                                                                                                                                                                       |
+| --- | ---------------------------------- | ---------------- | ------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1  | `outbox.relay`                     | issuer, identity | yes     | `packages/service-kit/src/data/outbox.ts`         | One relay publishes the events of every issuer and of the platform, in insertion order                                                                                                                                                                  |
+| P2  | `denial.platform-chain`            | issuer, identity | yes     | `packages/service-kit/src/audit.ts`               | A refused request that belongs to no issuer is recorded on the platform chain. Entries with an issuer use that issuer's tenant scope. issuer-service holds no platform login and uses `issuer.append_platform_denial`, which accepts only such an event |
+| P3a | `audit.append`                     | audit            | yes     | `services/audit-service/src/service.ts`           | The consumer appends to the chain of whichever issuer an event names, and to the platform chain                                                                                                                                                         |
+| P3b | `audit.platform-read`              | audit            | no      | `services/audit-service/src/service.ts`           | Platform audit search and verification, for holders of the platform-wide permission                                                                                                                                                                     |
+| P4a | `principal.resolve`                | identity         | yes     | `services/identity-service/src/service.ts`        | A person's issuers are not known until their memberships have been read                                                                                                                                                                                 |
+| P4b | `identity.platform-administration` | identity         | no      | `services/identity-service/src/service.ts`        | Platform roles and platform users belong to no issuer                                                                                                                                                                                                   |
+| P4c | `identity.account-status`          | identity         | no      | `services/identity-service/src/service.ts`        | Authorising the change needs the target's memberships in every issuer                                                                                                                                                                                   |
+| P5  | `idp.event-sync`                   | identity         | yes     | `services/identity-service/src/idp-events.ts`     | Identity-provider events name a subject, not an issuer                                                                                                                                                                                                  |
+| P6  | `offboarding.due-scan`             | issuer           | yes     | `services/issuer-platform-service/src/service.ts` | Finds the ids of due issuers only. Each completion runs in that issuer's tenant scope (ADR-041)                                                                                                                                                         |
+| P7  | `issuer.platform-read`             | issuer           | no      | `services/issuer-platform-service/src/service.ts` | Lists issuers for holders of the platform-wide permission                                                                                                                                                                                               |
+| P8  | `invitation.due-scan`              | identity         | yes     | `services/identity-service/src/invitations.ts`    | Finds the ids of due invitations, and deletes those whose person has signed in. Each invitation is processed in its issuer's tenant scope (ADR-043)                                                                                                     |
 
 **What is recorded.** `<schema>.platform_access_log` holds the database login, application name,
 backend, transaction id, reason, correlation id, actor, tenant (if any), first and last time, and a
@@ -285,6 +287,7 @@ means rows attributable to one issuer.
 | `issuer.outbox`                     | Yes (event envelopes)         | None (`tenantid` inside `envelope`)  | **No** before the F-02 remediation; yes with it              | On `main`, any issuer-service statement sees every issuer's event envelopes (tenant id, actor, action, resource, before/after values of allow-listed fields), pending and for 7 days after publishing. With the remediation: generated `tenant_id`; tenant contexts append own rows only; all else platform scope |
 | `identity.tenant_role_assignment`   | Yes                           | `tenant_id NOT NULL`                 | **Yes**                                                      | Memberships outside the declared context are invisible                                                                                                                                                                                                                                                            |
 | `identity.user_account`             | Yes (users of every issuer)   | None (membership in the table above) | **No** before the F-02 remediation; yes with it              | On `main`, any identity-service statement sees every user of every issuer: email, display name, status. With the remediation: visible through a membership in a declared tenant; declared lookup for invitations (D-15)                                                                                           |
+| `identity.user_invitation`          | Yes (invited emails, roles)   | `tenant_id NOT NULL`                 | Added by the remediation, with RLS                           | Invitations waiting for the background worker, and those whose person has not signed in (ADR-043)                                                                                                                                                                                                                 |
 | `identity.outbox`                   | Yes (event envelopes)         | None (`tenantid` inside `envelope`)  | **No** before the F-02 remediation; yes with it              | On `main`, any identity-service statement sees every issuer's event envelopes, including invited email addresses, pending and for 7 days after publishing. With the remediation: as `issuer.outbox`                                                                                                               |
 | `identity.role`                     | No (role definitions, shared) | None                                 | Yes, but only to keep system roles read-only                 | Not a tenant boundary                                                                                                                                                                                                                                                                                             |
 | `identity.platform_role_assignment` | No (platform memberships)     | None                                 | No before the F-02 remediation; with it, platform scope only | Platform data; protected by the application's authorisation and ADR-036                                                                                                                                                                                                                                           |
@@ -303,11 +306,14 @@ independently verified, so **F-02 stays open**.
 #### F-02 requirement (open; Stage 1B entry condition)
 
 The same requirement as ROADMAP "Stage 1B entry conditions", item 1. **Status (15 December 2026):**
-tenant isolation is _Implemented_ and _Tested_ on isolated PostgreSQL 18.6, RabbitMQ 4.4.1 and
-Valkey 9.1.3 (evidence: [F02_COMPLETION_REPORT.md](F02_COMPLETION_REPORT.md)). _Outstanding:_
-independent verification, and owner ratification of the mechanism (D-9, ADR-042) and of the
-invitation behaviour (D-15, ADR-043). The ADR-039 custody gates below are _Not implemented_. The
-requirement stays **open**.
+
+| Part                                                 | Implemented | Tested | Independently verified | Approved                                          |
+| ---------------------------------------------------- | ----------- | ------ | ---------------------- | ------------------------------------------------- |
+| Database tenant isolation and D-9 (ADR-042)          | Yes         | Yes    | **No**                 | With conditions; met for issuer-service only      |
+| D-15 invitations, asynchronous (ADR-043)             | Yes         | Yes    | **No**                 | **No** (timing version rejected)                  |
+| Dead letters ([finding](F02_DEAD_LETTER_CUSTODY.md)) | **No**      | **No** | **No**                 | ADR-039 design only; isolation slice to authorise |
+
+Evidence: [F02_COMPLETION_REPORT.md](F02_COMPLETION_REPORT.md). The requirement stays **open**.
 
 - **Required outcome:** no issuer can reach another issuer's tenant-attributable data through
   application queries, outbox records, user-directory access or other database access paths, with
@@ -333,8 +339,8 @@ requirement stays **open**.
   boundary, precisely"). It is tracked as a production-hardening item ("A tenant context that a
   compromised service cannot widen"). This exclusion is **not** an acceptance of cross-tenant access
   through normal application paths, and it does not narrow the required outcome above.
-- **Implementation decision (implemented as RLS plus one declared lookup, ADR-042; owner
-  ratification outstanding):** the F-02 design and implementation work selects the
+- **Implementation decision (implemented as RLS plus one declared lookup, ADR-042; approved with
+  conditions):** the F-02 design and implementation work selects the
   mechanism, and the choice needs owner approval. The options are:
   - tenant-isolation RLS;
   - tenant-scoped database functions for the user directory;
@@ -399,12 +405,12 @@ cannot pass without it.
 
 **Scope.** This matrix covers the ADR-039 design only. It does not cover `issuer.outbox`,
 `identity.outbox` or `identity.user_account`: their tenant isolation is covered by the F-02
-requirement above and ADR-042, which needs its own owner approval.
+requirement above and ADR-042.
 
 **Current behaviour.** None of the controls below is enforced. Dead letters stay in the broker DLQs
 and are replayed directly (MESSAGING.md). Issuer offboarding is a single-person operation: one user
 holding `issuer.status.manage` requests it, the issuer becomes `offboarding` (pending, cancellable)
-and issuer-service sets `offboarded` when the grace period ends (ADR-041). The two-person offboarding
+and issuer-platform-service sets `offboarded` when the grace period ends (ADR-041). The two-person offboarding
 decision is approved design only, until F02-S6 and gates AM-13 and AM-18 pass.
 
 **Approval rules (ADR-039).** Replay: two-person in production; single-person only in non-production
@@ -465,12 +471,13 @@ tenant-scoped from platform-wide work by login. Two limitations remain:
 - **It defends against defects inside a request, not against a compromised process.** It stops a
   query that forgets its tenant predicate, an injected statement that tries to widen or replace the
   declared context, and any attempt by the ordinary login to declare platform-wide scope. It does not
-  stop code that controls the whole service process, which holds both logins.
+  stop code that controls the whole service process. In identity- and audit-service that process holds
+  both logins; in issuer-service it holds the ordinary one only.
 - **Correctness of a tenant list depends on the application.** Whether the declared tenants are the
   right ones depends on application code (the verified principal, the route's access policy,
   `tenantScope()` and `scopeFor()`).
 
-The production design (ADR-034 options: split platform-wide and tenant-scoped deployables and roles,
+For issuer-service the split of deployables is done. The rest of the production design (ADR-034 options: split platform-wide and tenant-scoped deployables and roles,
 and/or a context signed by a component the service does not control) is not chosen yet.
 
 **What the database prevents.** For every statement executed by a service role: seeing or changing a
@@ -498,8 +505,9 @@ target's issuers gets the same `404` as for an unknown id.
 
 **What a compromised service process could still do.** Code running with a service's database
 credentials (remote code execution in the service, a malicious dependency, a leaked password) can open
-its own transactions and declare any scope in **its own schema**: read and change every issuer and
-configuration (issuer-service), every user, membership and custom role (identity-service, within the
+its own transactions in **its own schema** and declare any tenant list, and platform-wide scope if the
+process holds the platform login: read and change every issuer and configuration
+(issuer-platform-service; issuer-service only for issuers whose id the attacker knows), every user, membership and custom role (identity-service, within the
 permission-scope rules), or read every audit record and append records with valid hashes
 (audit-service). It cannot reach another service's schema, and the context-independent rules above
 still hold. Containing a compromised process is the job of the controls around it (separate
@@ -508,16 +516,17 @@ credentials per service, no shared roles, monitoring), not of RLS.
 The database is not the only thing a service's credentials reach. A compromised **identity-service**
 also holds Keycloak `realm-management` rights (`manage-users`, `view-users`, `view-events`) and is the
 system of record for role assignments, so it amounts to control of the platform — see "Known
-limitations". Every service also holds the shared Valkey and RabbitMQ credentials (same section).
+limitations". Compose also gives every service the shared Valkey and RabbitMQ credentials, except
+that issuer-service has neither and issuer-platform-service has no Valkey one (same section).
 
 **Why platform-wide scope remains necessary.** Several legitimate operations are not tied to one
 tenant: the audit consumer appends events for every issuer (its insert policy requires `all`);
 identity-service resolves a principal by reading the user's memberships across all issuers;
 platform administrators (platform-wide permission, MFA required) list and manage every issuer and
 user; access-denied events with no business change are recorded in their own platform-wide
-transaction. Each of these
-runs in the same service process as tenant-scoped requests but, since D-9, on a separate database
-login and for a catalogued, recorded reason.
+transaction. Since D-9 each of these
+uses a separate database login and a catalogued, recorded reason. For the issuer schema it also runs in
+a separate process; in identity- and audit-service it shares the process with tenant-scoped requests.
 
 **Why the database cannot tell legitimate from compromised.** The database sees a login role and a
 function call. A platform administrator's request and a compromised process produce the same call,
@@ -529,8 +538,8 @@ cannot know which tenants they belong to.
 
 **What would close the gap** (none is chosen for Stage 1A; ADR-034):
 
-1. **Split platform-wide and tenant-scoped work** _(partly done: D-9 separates the database logins
-   and functions, not the deployables)_ into separate deployables with separate database
+1. **Split platform-wide and tenant-scoped work** _(done for issuer-service; for identity- and
+   audit-service D-9 separates the logins and functions, not the deployables)_ into separate deployables with separate database
    roles, and split the context function so that only the platform/worker role can declare `all`. A
    compromised tenant-facing process could then no longer declare platform-wide scope, but could still
    declare any tenant list.
@@ -660,12 +669,17 @@ cannot know which tenants they belong to.
 - **Row-level security does not contain a compromised service.** See "Tenant isolation": a process
   that holds a service's platform login can declare platform-wide scope, and any service can declare
   any tenant list, for its own transactions. D-9 records platform-wide use; it does not prevent it.
+  issuer-service no longer holds its platform login; identity- and audit-service still do (ADR-042).
+- **Dead letters have no tenant isolation** ([finding](F02_DEAD_LETTER_CUSTODY.md)). This blocks the
+  closure of F-02.
 - **F-02 tenant isolation is not independently verified.** Until the remediation is merged, `main` has
   no RLS on `issuer.outbox`, `identity.outbox` and `identity.user_account`.
 - **Shared users are visible as shared (D-15 residual).** An issuer administrator who tries to disable
   a member of their own issuer is refused (`403`) if that person also belongs to another issuer, and
   so can infer that another membership exists, though not where. Closing this means making account
   status a platform-only operation, an owner decision.
+- **A failed invitation is not shown to the issuer** (ADR-043): telling them would disclose that the
+  account is new. Operators see it in the service log, at error level from the fifth attempt.
 - **Invitation email shows whether an account is new** to the owner of that mailbox only: new accounts
   receive a set-up email. The inviting issuer does not learn it from ATLAS.
 - **Messaging: single broker node, duplicates, recovery latency.** (F-01, the loss of consumer
@@ -682,8 +696,9 @@ cannot know which tenants they belong to.
   revocation; the window is at most `send_window`, 10 minutes (R-06, AM-22). Break-glass retirement
   will not see the gateway's Valkey outbox or messages in flight in the broker; the design records a
   snapshot in the request and shows it to the approvers, and F-03 remains open (R-07, AM-18).
-- **One Valkey credential for all services.** Compose gives every service the same `VALKEY_URL`
-  (database 0, one password), including services that do not use Valkey. Any compromised service can
+- **One Valkey credential for all services.** Compose gives every service except issuer- and
+  issuer-platform-service the same `VALKEY_URL` (database 0, one password), including others that do not
+  use Valkey. Any compromised service can
   therefore: delete, reorder or inject entries in the gateway's audit outbox (`outbox`,
   `outbox:processing:*`, `outbox:set-aside`; plain JSON), so gateway audit events (sign-in, sign-out,
   session expiry, CSRF and access denials) can be suppressed or forged as long as they claim a

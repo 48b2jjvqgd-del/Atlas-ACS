@@ -11,6 +11,7 @@ const SERVICE = {
   issuer: process.env.SYSTEM_TEST_ISSUER_URL ?? 'http://127.0.0.1:4008',
   identity: process.env.SYSTEM_TEST_IDENTITY_URL ?? 'http://127.0.0.1:4010',
   audit: process.env.SYSTEM_TEST_AUDIT_URL ?? 'http://127.0.0.1:4012',
+  issuerPlatform: process.env.SYSTEM_TEST_ISSUER_PLATFORM_URL ?? 'http://127.0.0.1:4013',
 };
 
 async function serviceToken(
@@ -123,6 +124,41 @@ describe('service-to-service security', () => {
         })
       ).status,
     ).toBe(403);
+  });
+
+  it('keeps the privileged issuer process out of reach of every service but the gateway (D-9)', async () => {
+    // Above all issuer-service: compromising it must not give a way to the platform database login.
+    for (const caller of ['issuer-service', 'identity-service', 'audit-service'])
+      expect(await serviceToken(caller, 'issuer-platform-service'), caller).toMatchObject({
+        status: 400,
+        error: 'invalid_scope',
+      });
+    // A token for issuer-service itself is not accepted there either, whoever holds it.
+    const forIssuer = await serviceToken('api-gateway', 'issuer-service');
+    expect(
+      (
+        await call(SERVICE.issuerPlatform, '/v1/tenants', {
+          authorization: `Bearer ${forIssuer.token}`,
+        })
+      ).status,
+    ).toBe(401);
+    // The gateway may call it, but only on behalf of a signed-in user.
+    const gateway = await serviceToken('api-gateway', 'issuer-platform-service');
+    expect(gateway.status).toBe(200);
+    const response = await call(SERVICE.issuerPlatform, '/v1/tenants', {
+      authorization: `Bearer ${gateway.token}`,
+    });
+    expect(response.status).toBe(401);
+    expect(response.body.detail).toBe('User token required');
+  });
+
+  it('lists every issuer for a platform reader and only their own for an issuer user', async () => {
+    const platform = await (await signedIn('platform.admin@atlas.test')).api('GET', '/v1/tenants');
+    expect(platform.status).toBe(200);
+    expect(platform.body.data.length).toBeGreaterThan(1);
+    const own = await (await signedIn('admin@northstar.test')).api('GET', '/v1/tenants');
+    expect(own.status).toBe(200);
+    expect(own.body.data.map((tenant: { id: string }) => tenant.id)).toEqual([NORTHSTAR]);
   });
 
   it('requires a user token on user routes even with a valid service token', async () => {

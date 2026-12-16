@@ -42,18 +42,18 @@ has approved the F-02 design for dead-letter custody, replay, discard and break-
 it does not cover `issuer.outbox`, `identity.outbox` or `identity.user_account`, and entry condition
 1 stays open ("F-02 design status and proposed implementation sequence" below). **Stage 1B has not started.**
 
-| #   | Deliverable                                                                                                                                                                                                                                                      | Acceptance evidence                                                                                            |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| 1   | **Keycloak OIDC authentication in the portal**: authorisation code + PKCE; secure session handling (backend-for-frontend or secure cookies); sign-out; MFA for platform administrators                                                                           | E2E sign-in and sign-out against Keycloak; no tokens in browser storage                                        |
-| 2   | **Backend-enforced RBAC**: identity-service roles and granular permissions; every API route declares its required permission; deny by default; permission-driven portal navigation                                                                               | Unit tests per permission; API tests proving `403` without permission                                          |
-| 3   | **Issuer administration and tenant isolation**: issuer-service tenant registry API (`/v1/tenants`), onboarding lifecycle, issuer configuration basics; tenant-scoped repository conventions; PostgreSQL row-level security as defence in depth                   | Integration tests per tenant-scoped table                                                                      |
-| 4   | **Tenant identity from verified claims only**: tenant context derived from validated token claims mapped by identity-service; client-supplied tenant IDs are never trusted and must match an authorised tenant                                                   | Tests that tamper with path, query, body and header tenant IDs                                                 |
-| 5   | **Cross-tenant access tests**: an automated suite in which a principal of tenant A receives `404` for every tenant B resource, across every tenant-scoped endpoint                                                                                               | Suite runs in CI; new endpoints must be added to it                                                            |
-| 6   | **Per-service database credentials and restricted permissions**: a migrator role plus one role per service, limited to its own schema (see [DATA_MODEL.md](../architecture/DATA_MODEL.md#mandatory-gate-per-service-credentials-and-restricted-permissions))     | Integration tests proving each role is denied every other schema                                               |
-| 7   | **Service-to-service authentication**: OAuth 2.0 client-credentials tokens (Keycloak locally) with a per-callee audience, validated by the service kit; per-route caller authorisation; mTLS design. Company PKI and token infrastructure integration is Stage 7 | Tests rejecting missing, expired, wrong-audience and wrong-caller tokens                                       |
-| 8   | **Audit foundations for sensitive configuration changes**: `configuration-changed` events written through a transactional outbox; append-only audit-service store with a per-tenant hash chain                                                                   | Tests proving a change cannot commit without its audit event, and that audit rows cannot be updated or deleted |
-| 9   | **RabbitMQ reconnection and resilience**: automatic reconnect and consumer resubscription, bounded publisher retry, retry with back-off via delay queues, poison-message handling, idempotent consumers                                                          | Integration tests that restart RabbitMQ mid-flow and assert no loss and no duplicate side effects              |
-| 10  | **End-to-end OpenTelemetry tracing verification**: local OTLP collector and trace backend in Compose; trace context propagated across HTTP and RabbitMQ; correlation ID recorded on spans                                                                        | Automated test asserting one trace spans portal → gateway → service → event consumer                           |
+| #   | Deliverable                                                                                                                                                                                                                                                                           | Acceptance evidence                                                                                            |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| 1   | **Keycloak OIDC authentication in the portal**: authorisation code + PKCE; secure session handling (backend-for-frontend or secure cookies); sign-out; MFA for platform administrators                                                                                                | E2E sign-in and sign-out against Keycloak; no tokens in browser storage                                        |
+| 2   | **Backend-enforced RBAC**: identity-service roles and granular permissions; every API route declares its required permission; deny by default; permission-driven portal navigation                                                                                                    | Unit tests per permission; API tests proving `403` without permission                                          |
+| 3   | **Issuer administration and tenant isolation**: issuer-service tenant registry API (`/v1/tenants`), onboarding lifecycle, issuer configuration basics; tenant-scoped repository conventions; PostgreSQL row-level security as defence in depth                                        | Integration tests per tenant-scoped table                                                                      |
+| 4   | **Tenant identity from verified claims only**: tenant context derived from validated token claims mapped by identity-service; client-supplied tenant IDs are never trusted and must match an authorised tenant                                                                        | Tests that tamper with path, query, body and header tenant IDs                                                 |
+| 5   | **Cross-tenant access tests**: an automated suite in which a principal of tenant A receives `404` for every tenant B resource, across every tenant-scoped endpoint                                                                                                                    | Suite runs in CI; new endpoints must be added to it                                                            |
+| 6   | **Per-service database credentials and restricted permissions**: a migrator role plus one role per service, limited to its own schema (see [DATA_MODEL.md](../architecture/DATA_MODEL.md#mandatory-gate-per-service-credentials-and-restricted-permissions--implemented-in-stage-1a)) | Integration tests proving each role is denied every other schema                                               |
+| 7   | **Service-to-service authentication**: OAuth 2.0 client-credentials tokens (Keycloak locally) with a per-callee audience, validated by the service kit; per-route caller authorisation; mTLS design. Company PKI and token infrastructure integration is Stage 7                      | Tests rejecting missing, expired, wrong-audience and wrong-caller tokens                                       |
+| 8   | **Audit foundations for sensitive configuration changes**: `configuration-changed` events written through a transactional outbox; append-only audit-service store with a per-tenant hash chain                                                                                        | Tests proving a change cannot commit without its audit event, and that audit rows cannot be updated or deleted |
+| 9   | **RabbitMQ reconnection and resilience**: automatic reconnect and consumer resubscription, bounded publisher retry, retry with back-off via delay queues, poison-message handling, idempotent consumers                                                                               | Integration tests that restart RabbitMQ mid-flow and assert no loss and no duplicate side effects              |
+| 10  | **End-to-end OpenTelemetry tracing verification**: local OTLP collector and trace backend in Compose; trace context propagated across HTTP and RabbitMQ; correlation ID recorded on spans                                                                                             | Automated test asserting one trace spans portal → gateway → service → event consumer                           |
 
 Also in 1A: a Valkey-backed rate-limit store at the gateway.
 
@@ -232,11 +232,14 @@ Stage 1B, and does not resolve or accept these findings.
      boundary, precisely"). It is tracked as a production-hardening item ("A tenant context that a
      compromised service cannot widen"). This exclusion is **not** an acceptance of cross-tenant access
      through normal application paths, and it does not narrow the required outcome above.
-   - **Status (15 December 2026).** Tenant isolation: _Implemented, Tested_ (ADR-042, ADR-043,
-     [completion report](../security/F02_COMPLETION_REPORT.md)). _Outstanding:_ independent
-     verification, owner ratification of D-9 and D-15. Dead-letter custody (ADR-039): _Not
-     implemented_, 22 gates open. This entry condition stays **open**.
-   - **Implementation decision (implemented; owner ratification outstanding):** the F-02 design and implementation work selects the
+   - **Status (15 December 2026).** Database tenant isolation: _Implemented, Tested_ (ADR-042, ADR-043,
+     [completion report](../security/F02_COMPLETION_REPORT.md)). D-9: _Approved with conditions_; the
+     condition is met for issuer-service, open for identity- and audit-service. D-15: the timing
+     approach was rejected; its asynchronous replacement is _Implemented, Tested_, approval
+     outstanding. Independent verification: _Outstanding_. Dead letters: **no tenant isolation**; this
+     blocks closure ([finding and milestone](../security/F02_DEAD_LETTER_CUSTODY.md)). This entry
+     condition stays **open**.
+   - **Implementation decision (implemented; D-9 approved with conditions):** the F-02 design and implementation work selects the
      mechanism, and the choice needs owner approval. The options are:
      - tenant-isolation RLS;
      - tenant-scoped database functions for the user directory;
@@ -300,12 +303,12 @@ implementation acceptance matrix") are open, and entry condition 1 stays **open*
 
 **Not covered by ADR-039 (still open within entry condition 1).** The tenant isolation of
 `issuer.outbox`, `identity.outbox` and `identity.user_account` has its own decisions (ADR-042 and
-ADR-043, _Proposed_). It is _Implemented_ and _Tested_; independent verification and owner approval are
-_Outstanding_.
+ADR-043). It is _Implemented_ and _Tested_. ADR-042 is _Approved with conditions_; independent
+verification, and approval of the revised ADR-043, are _Outstanding_.
 
 **Current offboarding behaviour.** Issuer offboarding is a single-person operation today: one user
 holding `issuer.status.manage` requests it, the issuer becomes `offboarding` (pending, treated as
-suspended, cancellable back to its previous status) and issuer-service sets `offboarded` when the
+suspended, cancellable back to its previous status) and issuer-platform-service sets `offboarded` when the
 grace period ends (ADR-041, _Proposed_). The approved design requires a two-person offboarding
 decision in every environment; it is not enforced until F02-S6 and its gates (AM-13, AM-18) pass.
 

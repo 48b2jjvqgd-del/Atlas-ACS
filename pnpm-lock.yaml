@@ -521,6 +521,40 @@ importers:
         specifier: ^6.2.13
         version: 6.2.13
 
+  services/issuer-platform-service:
+    dependencies:
+      '@atlas/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@atlas/issuer-service':
+        specifier: workspace:*
+        version: link:../issuer-service
+      '@atlas/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
+      '@atlas/schemas':
+        specifier: workspace:*
+        version: link:../../packages/schemas
+      '@atlas/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@atlas/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
+      jose:
+        specifier: ^6.2.13
+        version: 6.2.13
+
   services/issuer-service:
     dependencies:
       '@atlas/contracts':
@@ -630,6 +664,9 @@ importers:
       '@atlas/identity-service':
         specifier: workspace:*
         version: link:../../services/identity-service
+      '@atlas/issuer-platform-service':
+        specifier: workspace:*
+        version: link:../../services/issuer-platform-service
       '@atlas/issuer-service':
         specifier: workspace:*
         version: link:../../services/issuer-service

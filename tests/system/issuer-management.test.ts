@@ -187,35 +187,35 @@ describe('issuer management', () => {
       displayName: 'New Administrator',
       roles: ['issuer-administrator'],
     });
-    expect(invited.status).toBe(201);
-    expect(invited.body.data).toMatchObject({
+    // Accepted, not carried out: the answer repeats the request and holds no id (D-15, ADR-043).
+    expect(invited.status).toBe(202);
+    expect(invited.body.data).toEqual({
+      status: 'accepted',
       email,
-      status: 'invited',
       roles: ['issuer-administrator'],
     });
 
     const users = await admin.api('GET', `/v1/tenants/${id}/users`);
-    expect(users.body.data.map((u: { email: string }) => u.email)).toEqual([email]);
+    expect(users.body.data).toEqual([
+      expect.objectContaining({ email, status: 'invited', roles: ['issuer-administrator'] }),
+    ]);
+    const invitationId = users.body.data[0].id as string;
 
-    const changed = await admin.api(
-      'PUT',
-      `/v1/tenants/${id}/users/${invited.body.data.id}/roles`,
-      { roles: ['issuer-administrator', 'compliance-officer'] },
-    );
+    const changed = await admin.api('PUT', `/v1/tenants/${id}/users/${invitationId}/roles`, {
+      roles: ['issuer-administrator', 'compliance-officer'],
+    });
     expect(changed.body.data.roles).toEqual(['compliance-officer', 'issuer-administrator']);
     // Platform roles can never be assigned inside an issuer.
-    const escalation = await admin.api(
-      'PUT',
-      `/v1/tenants/${id}/users/${invited.body.data.id}/roles`,
-      { roles: ['platform-super-admin'] },
-    );
+    const escalation = await admin.api('PUT', `/v1/tenants/${id}/users/${invitationId}/roles`, {
+      roles: ['platform-super-admin'],
+    });
     expect(escalation.status).toBe(400);
 
     const [record] = await auditFor(admin, id, 'user.tenant-roles.changed');
     expect(record.changes[0]).toMatchObject({ field: 'roles' });
     await auditFor(admin, id, 'user.invited');
 
-    const removed = await admin.api('DELETE', `/v1/tenants/${id}/users/${invited.body.data.id}`);
+    const removed = await admin.api('DELETE', `/v1/tenants/${id}/users/${invitationId}`);
     expect(removed.status).toBe(204);
   });
 

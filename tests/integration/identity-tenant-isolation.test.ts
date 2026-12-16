@@ -1,14 +1,17 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Permission, Principal } from '@atlas/contracts';
+import { processDueInvitations } from '@atlas/identity-service/invitations';
 import { createIdentityService } from '@atlas/identity-service/service';
-import { createService } from '@atlas/service-kit';
+import { createLogger } from '@atlas/observability';
+import { createPostgresConnector, createService } from '@atlas/service-kit';
 import {
   createTestIssuer,
   principal,
   staticPrincipals,
   TEST_ISSUER,
 } from '@atlas/service-kit/testing';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDatabase, withClient, type TestDatabase } from './database.js';
 import { infrastructure } from './env.js';
 
@@ -18,9 +21,11 @@ import { infrastructure } from './env.js';
  * works in a tenant-A context: users of other issuers are invisible, and a new user can be created
  * only together with a membership in A.
  *
- * D-15 (ADR-043): an issuer cannot tell from an invitation — its status, body, audit record or
- * timing — whether the email was new, already had an account with another issuer or the
- * platform, or belongs to a disabled account; nor confirm the id of another issuer's user.
+ * D-15 (ADR-043): an issuer cannot tell from an invitation — its answer, the statements the request
+ * runs, the user list or the audit trail, before or after the invitation is processed — whether the
+ * email was new, already had an account with another issuer or the platform, or belongs to a
+ * disabled account; nor confirm the id of another issuer's user. The service's own worker is
+ * effectively switched off here (INVITATION_INTERVAL_MS), so each test decides when it runs.
  */
 let db: TestDatabase;
 let tokens: Awaited<ReturnType<typeof createTestIssuer>>;
@@ -43,10 +48,29 @@ const emails = {
   multiBC: `bc.${suffix}@isolation.test`,
   platformOnly: `p.${suffix}@isolation.test`,
 };
-/** Minimum invitation response time for this test (production default: 1500 ms). */
-const FLOOR_MS = 400;
-/** Simulated identity-provider latency, paid only when a new account is created. */
-const IDP_DELAY_MS = 150;
+/** Emails the (fake) identity provider was asked to create an account for. */
+const idpCalls: string[] = [];
+const idp = {
+  ensureUser: async (user: { email: string }) => {
+    idpCalls.push(user.email);
+    return randomUUID();
+  },
+  sendInvitation: async () => true,
+  setEnabled: async () => undefined,
+  requireSecondFactor: async () => true,
+  endSessions: async () => undefined,
+  loginErrors: async () => [],
+};
+let worker: ReturnType<typeof createPostgresConnector>;
+const logger = createLogger({
+  service: 'integration',
+  version: '0',
+  environment: 'test',
+  level: 'silent',
+});
+/** One worker cycle, as the service runs it in the background. */
+const processInvitations = () =>
+  processDueInvitations({ pool: worker.pool, idp, tenantAcceptsUsers: async () => true, logger });
 
 const actors: Record<string, Principal> = {
   [ids.adminA]: principal({
@@ -135,17 +159,14 @@ beforeAll(async () => {
       [ids.platformOnly],
     );
   });
-  const idp = {
-    ensureUser: async () => {
-      await new Promise((resolve) => setTimeout(resolve, IDP_DELAY_MS));
-      return randomUUID();
-    },
-    sendInvitation: async () => true,
-    setEnabled: async () => undefined,
-    requireSecondFactor: async () => true,
-    endSessions: async () => undefined,
-    loginErrors: async () => [],
-  };
+  worker = createPostgresConnector({
+    url: db.roleUrl('identity-service'),
+    platformUrl: db.platformRoleUrl('identity-service'),
+    applicationName: 'it-invitation-worker',
+    logger,
+    maxConnections: 4,
+    tenantContextSchema: 'identity',
+  });
   const fakeIssuerFetch: typeof fetch = async (input) => {
     const url = input instanceof Request ? input.url : String(input);
     const tenantId = new URL(url).pathname.split('/').pop()!;
@@ -179,8 +200,9 @@ beforeAll(async () => {
       OIDC_ISSUER_URL: TEST_ISSUER,
       SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
       IDP_EVENT_POLL_INTERVAL_MS: '0',
-      // Mutation testing only (ATLAS_D15_MUTATION_FLOOR=0): removing the floor must fail D-15.
-      INVITATION_MIN_RESPONSE_MS: process.env.ATLAS_D15_MUTATION_FLOOR ?? String(FLOOR_MS),
+      INVITATION_INTERVAL_MS: '3600000',
+      // The relay polls in this process too; its statements would mix with those a test records.
+      OUTBOX_RELAY_INTERVAL_MS: '3600000',
     },
     {
       overrides: {
@@ -195,6 +217,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await service?.stop();
+  await worker?.close();
   await db?.drop();
 });
 
@@ -211,7 +234,6 @@ async function call(
     ...(correlationId ? { 'x-correlation-id': correlationId } : {}),
     ...(payload ? { 'content-type': 'application/json' } : {}),
   };
-  const started = performance.now();
   const response = await service.app.inject({
     method: method as 'GET',
     url,
@@ -220,7 +242,6 @@ async function call(
   });
   return {
     status: response.statusCode,
-    ms: performance.now() - started,
     raw: response.body,
     body: (response.body ? response.json() : {}) as {
       data?: Record<string, unknown>;
@@ -245,25 +266,57 @@ const membershipsOf = (userId: string) =>
       .sort(),
   );
 
+const accountId = (email: string) =>
+  withClient(
+    db.migratorUrl,
+    async (client) =>
+      (
+        await client.query<{ id: string }>(
+          'SELECT id FROM identity.user_account WHERE email = $1',
+          [email],
+        )
+      ).rows[0]?.id,
+  );
+
+type Listed = {
+  id: string;
+  email: string;
+  displayName: string;
+  status: string;
+  roles: string[];
+  createdAt: string;
+  lastSignInAt: string | null;
+};
+/** What tenant A's administrator sees for an email in the user list. */
+async function listed(email: string): Promise<Listed | undefined> {
+  const response = await call('GET', `/v1/tenants/${TENANT_A}/users`);
+  const rows = (response.body.data as unknown as Listed[]).filter((user) => user.email === email);
+  expect(rows.length, `${email} is listed at most once`).toBeLessThanOrEqual(1);
+  return rows[0];
+}
+
 describe('identity-service tenant routes under the user-directory policies', () => {
-  it('invites a new user into tenant A: created with its membership in one transaction', async () => {
-    const created = await call('POST', `/v1/tenants/${TENANT_A}/users`, {
-      email: `new.${suffix}@isolation.test`,
+  it('invites a new user into tenant A: accepted at once, created with its membership later', async () => {
+    const email = `new.${suffix}@isolation.test`;
+    const accepted = await call('POST', `/v1/tenants/${TENANT_A}/users`, {
+      email,
       displayName: 'New User',
       roles: ['reporting-user'],
     });
-    expect(created.status).toBe(201);
-    expect(created.body.data).toMatchObject({
-      email: `new.${suffix}@isolation.test`,
+    expect(accepted.status).toBe(202);
+    expect(accepted.body.data).toEqual({ status: 'accepted', email, roles: ['reporting-user'] });
+    expect(await accountId(email)).toBeUndefined();
+    expect(await listed(email)).toMatchObject({
       status: 'invited',
       tenantId: TENANT_A,
       roles: ['reporting-user'],
     });
-    expect(await membershipsOf(created.body.data!.id as string)).toEqual(['A:reporting-user']);
-    const listed = await call('GET', `/v1/tenants/${TENANT_A}/users`);
-    expect((listed.body.data as unknown as { id: string }[]).map((u) => u.id)).toContain(
-      created.body.data!.id,
-    );
+
+    expect((await processInvitations()).failed).toEqual([]);
+    const userId = (await accountId(email))!;
+    expect(await membershipsOf(userId)).toEqual(['A:reporting-user']);
+    // The issuer still sees its invitation, under the invitation's id, not the account's.
+    expect((await listed(email))!.id).not.toBe(userId);
   });
 
   it('does not list, change or remove a user of tenant B from tenant A', async () => {
@@ -286,8 +339,8 @@ describe('identity-service tenant routes under the user-directory policies', () 
       displayName: 'Ignored',
       roles: ['customer-support'],
     });
-    expect(joined.status).toBe(201);
-    expect(joined.body.data).toMatchObject({ id: ids.userB, roles: ['customer-support'] });
+    expect(joined.status).toBe(202);
+    await processInvitations();
     // Tenant B's membership is neither visible in the response nor changed.
     expect(await membershipsOf(ids.userB)).toEqual(['A:customer-support', 'B:fraud-analyst']);
   });
@@ -296,8 +349,8 @@ describe('identity-service tenant routes under the user-directory policies', () 
     const rows = await withClient(db.migratorUrl, (client) =>
       client.query<{ tenant_id: string | null; action: string }>(
         `SELECT tenant_id, envelope->'data'->>'action' AS action FROM identity.outbox
-          WHERE envelope->'data'->'resource'->>'id' = $1`,
-        [ids.userB],
+          WHERE envelope->'data'->'resource'->>'name' = $1`,
+        [emails.userB],
       ),
     );
     expect(rows.rows.length).toBeGreaterThan(0);
@@ -348,121 +401,177 @@ const outboxFor = (correlationId: string) =>
     ),
   );
 
-/** Everything an issuer can observe, with what it chose itself (the email) and ids normalised. */
-function observable(response: Awaited<ReturnType<typeof call>>, email: string) {
-  const data = response.body.data ?? {};
-  return JSON.stringify({
-    status: response.status,
-    keys: Object.keys(data).sort(),
-    data: {
-      ...data,
-      id: typeof data.id === 'string' ? '<id>' : data.id,
-      email: data.email === email ? '<email>' : data.email,
-      displayName: data.displayName === email ? '<email>' : data.displayName,
-      createdAt: typeof data.createdAt === 'string' ? '<time>' : data.createdAt,
-    },
-    meta: Object.keys(response.body.meta ?? {}).sort(),
-  });
-}
+/** Everything an issuer can observe, with what it chose itself (the email), ids and times normalised. */
+const normalise = (text: string, email: string) =>
+  text
+    .replaceAll(email, '<email>')
+    .replace(/"correlationId":"[^"]*"/g, '"correlationId":"<id>"')
+    .replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, (id) =>
+      id === TENANT_A ? '<tenant-a>' : id === ids.adminA ? '<admin-a>' : '<id>',
+    )
+    .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<time>');
 
 describe('D-15: issuer invitations do not disclose whether an account exists', () => {
   type Case = 'new' | 'activeElsewhere' | 'disabled' | 'multiTenant' | 'platformUser';
+  const cases: Case[] = ['new', 'activeElsewhere', 'disabled', 'multiTenant', 'platformUser'];
   const subjects = {} as Record<Case, { id?: string; email: string }>;
-  const results = {} as Record<Case, { observable: string; ms: number; correlationId: string }>;
+  const answers = {} as Record<Case, string>;
+  const statements = {} as Record<Case, string[]>;
+  const before = {} as Record<Case, Listed>;
+  const correlation = {} as Record<Case, string>;
+  let idpCallsDuringRequests = -1;
+
+  const distinct = (values: Record<Case, unknown>) => [
+    ...new Set(Object.values(values).map((value) => JSON.stringify(value))),
+  ];
+  const perCase = async <T>(read: (key: Case) => Promise<T>) => {
+    const result = {} as Record<Case, T>;
+    for (const key of cases) result[key] = await read(key);
+    return result;
+  };
 
   beforeAll(async () => {
+    const other = (label: string, options: Parameters<typeof seedAccount>[1]) =>
+      seedAccount(label, options);
     subjects.new = { email: `fresh.${randomBytes(3).toString('hex')}@isolation.test` };
-    subjects.activeElsewhere = await seedAccount('active-b', {
-      status: 'active',
-      tenants: [TENANT_B],
-    });
-    subjects.disabled = await seedAccount('disabled-b', {
-      status: 'disabled',
-      tenants: [TENANT_B],
-    });
-    subjects.multiTenant = await seedAccount('multi-bc', {
+    subjects.activeElsewhere = await other('active-b', { status: 'active', tenants: [TENANT_B] });
+    subjects.disabled = await other('disabled-b', { status: 'disabled', tenants: [TENANT_B] });
+    subjects.multiTenant = await other('multi-bc', {
       status: 'active',
       tenants: [TENANT_B, TENANT_C],
     });
-    subjects.platformUser = await seedAccount('platform', {
+    subjects.platformUser = await other('platform', {
       status: 'active',
       tenants: [],
       platform: true,
     });
-    for (const key of Object.keys(subjects) as Case[]) {
-      const correlationId = `d15-${key}-${randomBytes(4).toString('hex')}`;
+    const callsBefore = idpCalls.length;
+    for (const key of cases) {
+      correlation[key] = `d15-${key}-${randomBytes(4).toString('hex')}`;
+      // Every statement the request sends to the database, in order.
+      const seen: string[] = [];
+      const original = pg.Client.prototype.query;
+      const spy = vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (
+        this: pg.Client,
+        ...args: unknown[]
+      ) {
+        const first = args[0] as string | { text?: string };
+        seen.push(typeof first === 'string' ? first : (first?.text ?? ''));
+        return (original as (...a: unknown[]) => unknown).apply(this, args) as never;
+      } as never);
       const response = await call(
         'POST',
         `/v1/tenants/${TENANT_A}/users`,
         { email: subjects[key].email, displayName: 'Typed By Tenant A', roles: ['reporting-user'] },
         ids.adminA,
-        correlationId,
-      );
-      expect(response.status, `${key}: ${response.raw}`).toBe(201);
-      results[key] = {
-        observable: observable(response, subjects[key].email),
-        ms: response.ms,
-        correlationId,
-      };
+        correlation[key],
+      ).finally(() => spy.mockRestore());
+      statements[key] = seen;
+      answers[key] = normalise(`${response.status} ${response.raw}`, subjects[key].email);
+      before[key] = (await listed(subjects[key].email))!;
     }
+    idpCallsDuringRequests = idpCalls.length - callsBefore;
+    const cycle = await processInvitations();
+    expect(cycle.failed).toEqual([]);
+    expect(cycle.processed.length).toBeGreaterThanOrEqual(cases.length);
   });
 
-  it('answers with the same status and body for a new email, an active, a disabled, a multi-tenant and a platform account', () => {
-    const variants = new Set(Object.values(results).map((r) => r.observable));
-    expect(variants.size, [...variants].join('\n')).toBe(1);
-    expect(JSON.parse([...variants][0]!).data).toMatchObject({
+  it('answers every email identically: accepted, with nothing but what the issuer sent', () => {
+    expect(distinct(answers)).toHaveLength(1);
+    const body = JSON.parse(answers.new.slice('202 '.length)) as { data: unknown };
+    expect(answers.new).toMatch(/^202 /);
+    expect(body.data).toEqual({
+      status: 'accepted',
       email: '<email>',
-      displayName: '<email>',
-      status: 'invited',
-      lastSignInAt: null,
-      tenantId: TENANT_A,
       roles: ['reporting-user'],
     });
   });
 
-  it('takes at least the configured minimum in every case, hiding the provider round trip', () => {
-    for (const [key, { ms }] of Object.entries(results))
-      expect(ms, key).toBeGreaterThanOrEqual(FLOOR_MS - 5);
-    const times = Object.values(results).map((r) => r.ms);
-    // Only the new account paid IDP_DELAY_MS; the spread stays well below it plus the floor.
-    expect(Math.max(...times) - Math.min(...times)).toBeLessThan(FLOOR_MS - IDP_DELAY_MS);
+  it('runs the same statements for every email and never looks the account up or calls the provider', () => {
+    // Timing follows from work done: with the same statements and no provider call, a difference in
+    // response time has no cause that depends on the account.
+    for (const key of cases) expect(statements[key], key).toEqual(statements.new);
+    expect(statements.new.length).toBeGreaterThan(3); // the spy did see the request
+    expect(statements.new.join('\n')).not.toMatch(/user_directory_lookup/);
+    expect(idpCallsDuringRequests).toBe(0);
+    expect(idpCalls).toContain(subjects.new.email); // processed later, for the new account only
+    for (const key of cases.filter((k) => k !== 'new'))
+      expect(idpCalls, key).not.toContain(subjects[key].email);
   });
 
-  it('records the same audit events, in tenant A’s trail only, in every case', async () => {
-    const shapes = new Set<string>();
-    for (const [key, { correlationId }] of Object.entries(results)) {
-      const events = await outboxFor(correlationId);
+  it('lists every invited person identically, and no differently once processed', async () => {
+    const after = await perCase(async (key) => (await listed(subjects[key].email))!);
+    expect(after).toEqual(before); // ids, times, roles and status all unchanged
+    const shapes = Object.fromEntries(
+      cases.map((key) => [key, normalise(JSON.stringify(after[key]), subjects[key].email)]),
+    ) as Record<Case, string>;
+    expect(distinct(shapes)).toHaveLength(1);
+    expect(after.disabled).toMatchObject({
+      status: 'invited',
+      lastSignInAt: null,
+      displayName: subjects.disabled.email,
+    });
+    // The id is the invitation's: it does not equal, so cannot confirm, the account's.
+    for (const key of cases)
+      expect(after[key].id, key).not.toBe(await accountId(subjects[key].email));
+  });
+
+  it('records the same audit events, in tenant A’s trail only, and none when processed', async () => {
+    const shapes = await perCase(async (key) => {
+      const events = await outboxFor(correlation[key]);
       expect(
         events.rows.map((e) => e.tenant_id),
         key,
       ).toEqual([TENANT_A, TENANT_A]);
-      shapes.add(
-        JSON.stringify(
-          events.rows.map((e) => ({
-            action: e.action,
-            changes: (e.data.changes as { field: string }[]).map((c) => c.field),
-            metadata: e.data.metadata ?? null,
-            name: (e.data.resource as { name: string }).name === subjects[key as Case].email,
-          })),
-        ),
+      return normalise(
+        JSON.stringify(events.rows.map(({ action, data }) => ({ action, data }))),
+        subjects[key].email,
       );
-    }
-    expect([...shapes]).toEqual([
-      JSON.stringify([
-        {
-          action: 'user.invited',
-          changes: ['email'],
-          metadata: { userType: 'issuer' },
-          name: true,
-        },
-        { action: 'user.tenant-roles.changed', changes: ['roles'], metadata: null, name: true },
-      ]),
+    });
+    expect(distinct(shapes)).toHaveLength(1);
+    expect(shapes.new).toMatch(/user\.invited.*user\.tenant-roles\.changed/);
+    // Nothing else names these people: processing writes no audit event an issuer could time.
+    const named = await withClient(db.migratorUrl, (client) =>
+      client.query(
+        `SELECT 1 FROM identity.outbox WHERE envelope->'data'->'resource'->>'name' = ANY($1)`,
+        [cases.map((key) => subjects[key].email)],
+      ),
+    );
+    expect(named.rowCount).toBe(cases.length * 2);
+  });
+
+  it('answers a role change identically, before anyone has signed in', async () => {
+    const results = await perCase(async (key) => {
+      const response = await call('PUT', `/v1/tenants/${TENANT_A}/users/${before[key].id}/roles`, {
+        roles: ['reporting-user', 'customer-support'],
+      });
+      return normalise(`${response.status} ${response.raw}`, subjects[key].email);
+    });
+    expect(distinct(results)).toHaveLength(1);
+    expect(results.new).toMatch(/^200 /);
+    expect((await processInvitations()).failed).toEqual([]);
+    expect(await membershipsOf(subjects.platformUser.id!)).toEqual([
+      'A:customer-support',
+      'A:reporting-user',
     ]);
+  });
+
+  it('answers a status change by invitation id identically: there is no such account', async () => {
+    const results = await perCase(async (key) => {
+      const response = await call('POST', `/v1/identity/users/${before[key].id}/status`, {
+        status: 'disabled',
+        reason: 'probe',
+      });
+      return normalise(`${response.status} ${response.raw}`, subjects[key].email);
+    });
+    expect(distinct(results)).toHaveLength(1);
+    expect(results.new).toMatch(/^404 /);
   });
 
   it('keeps existing accounts as they were: other memberships untouched, a disabled account disabled', async () => {
     expect(await membershipsOf(subjects.multiTenant.id!)).toEqual(
       [
+        'A:customer-support',
         'A:reporting-user',
         'B:fraud-analyst',
         '?:fraud-analyst', // tenant C
@@ -476,82 +585,88 @@ describe('D-15: issuer invitations do not disclose whether an account exists', (
     expect(state.rows[0]!.status).toBe('disabled');
   });
 
-  it('lists members relative to their membership, and shows them as they are once they sign in', async () => {
-    const listed = await call('GET', `/v1/tenants/${TENANT_A}/users`);
-    const byId = new Map(
-      (listed.body.data as unknown as Record<string, unknown>[]).map((u) => [u.id, u]),
-    );
-    for (const key of ['activeElsewhere', 'disabled', 'multiTenant', 'platformUser'] as const) {
-      const member = byId.get(subjects[key].id!) as Record<string, unknown>;
-      expect(member, key).toMatchObject({
-        status: 'invited',
-        lastSignInAt: null,
-        displayName: subjects[key].email,
-      });
-      expect(Date.now() - Date.parse(member.createdAt as string), key).toBeLessThan(120_000);
-    }
+  it('shows a member as they are once they sign in, with the invitation as start of membership', async () => {
     await withClient(db.migratorUrl, (client) =>
       client.query('UPDATE identity.user_account SET last_sign_in_at = now() WHERE id = $1', [
         subjects.multiTenant.id,
       ]),
     );
-    const after = await call('GET', `/v1/tenants/${TENANT_A}/users`);
-    expect(
-      (after.body.data as unknown as Record<string, unknown>[]).find(
-        (u) => u.id === subjects.multiTenant.id,
-      ),
-    ).toMatchObject({ status: 'active', displayName: 'Name given elsewhere multi-bc' });
+    for (const when of ['before the clean-up', 'after the clean-up']) {
+      expect(await listed(subjects.multiTenant.email), when).toMatchObject({
+        id: subjects.multiTenant.id,
+        status: 'active',
+        displayName: 'Name given elsewhere multi-bc',
+        createdAt: before.multiTenant.createdAt,
+      });
+      await processInvitations();
+    }
+    const left = await withClient(db.migratorUrl, (client) =>
+      client.query('SELECT 1 FROM identity.user_invitation WHERE email = $1', [
+        subjects.multiTenant.email,
+      ]),
+    );
+    expect(left.rowCount).toBe(0);
   });
 
   it('keeps a member’s start, name and status when every role they hold is replaced', async () => {
     const userId = subjects.multiTenant.id!;
-    const find = async () =>
-      (
-        (await call('GET', `/v1/tenants/${TENANT_A}/users`)).body.data as unknown as {
-          id: string;
-          createdAt: string;
-          roles: string[];
-        }[]
-      ).find((u) => u.id === userId)!;
-    const before = await find();
-    const replacement = before.roles.includes('customer-support')
-      ? 'reporting-user'
-      : 'customer-support';
+    const start = (await listed(subjects.multiTenant.email))!;
     const changed = await call('PUT', `/v1/tenants/${TENANT_A}/users/${userId}/roles`, {
-      roles: [replacement],
+      roles: ['fraud-analyst'],
     });
     expect(changed.status).toBe(200);
-    expect(await find()).toEqual({ ...before, roles: [replacement] });
-    expect(before).toMatchObject({ status: 'active' });
+    expect(await listed(subjects.multiTenant.email)).toEqual({
+      ...start,
+      roles: ['fraud-analyst'],
+    });
+    expect(start).toMatchObject({ status: 'active' });
   });
 
   it('treats a repeated invitation as a role merge, recorded as an invitation once', async () => {
     const email = `repeat.${randomBytes(3).toString('hex')}@isolation.test`;
-    const first = await call('POST', `/v1/tenants/${TENANT_A}/users`, {
-      email,
-      displayName: 'Repeat',
-      roles: ['reporting-user'],
-    });
-    const second = await call('POST', `/v1/tenants/${TENANT_A}/users`, {
-      email,
-      displayName: 'Repeat Again',
-      roles: ['customer-support'],
-    });
-    expect([first.status, second.status]).toEqual([201, 201]);
-    expect(second.body.data).toMatchObject({
-      id: first.body.data!.id,
+    const invite = (roles: string[]) =>
+      call('POST', `/v1/tenants/${TENANT_A}/users`, { email, displayName: 'Repeat', roles });
+    expect((await invite(['reporting-user'])).status).toBe(202);
+    const first = (await listed(email))!;
+    await processInvitations();
+    const second = await invite(['customer-support']);
+    // The answer repeats this request; it does not reveal the roles held before.
+    expect(second.body.data).toEqual({ status: 'accepted', email, roles: ['customer-support'] });
+    await processInvitations();
+    expect(await listed(email)).toEqual({
+      ...first,
       roles: ['customer-support', 'reporting-user'],
     });
-    // The membership start did not move with the second grant.
-    expect(second.body.data!.createdAt).toBe(first.body.data!.createdAt);
+    expect(await membershipsOf((await accountId(email))!)).toEqual([
+      'A:customer-support',
+      'A:reporting-user',
+    ]);
     const invited = await withClient(db.migratorUrl, (client) =>
       client.query(
         `SELECT 1 FROM identity.outbox WHERE envelope->'data'->>'action' = 'user.invited'
-            AND envelope->'data'->'resource'->>'id' = $1`,
-        [first.body.data!.id],
+            AND envelope->'data'->'resource'->>'name' = $1`,
+        [email],
       ),
     );
     expect(invited.rowCount).toBe(1);
+  });
+
+  it('does not let an administrator act on their own invitation, or withdraw another issuer’s', async () => {
+    const own = await call('POST', `/v1/tenants/${TENANT_A}/users`, {
+      email: actors[ids.adminA]!.email,
+      displayName: 'Me',
+      roles: ['fraud-manager'],
+    });
+    expect(own.status).toBe(409);
+    const inA = before.new.id;
+    const fromC = await call(
+      'DELETE',
+      `/v1/tenants/${TENANT_C}/users/${inA}`,
+      undefined,
+      ids.adminC,
+    );
+    expect(fromC.status).toBe(404);
+    expect((await listed(subjects.new.email))!.id).toBe(inA);
   });
 
   it('refuses an unauthorised invitation identically whatever the email, and changes nothing', async () => {

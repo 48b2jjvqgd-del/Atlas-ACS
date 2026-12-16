@@ -54,7 +54,7 @@ Requirement type, for each mitigation:
 | VK-1          | Gateway audit events can be lost                     | High                                           | Open; reproduced 13 Dec 2026 (loss path 1)                                                                                         | A   | I   | P   | Mandatory                      |
 | VK-2 (= F-03) | Gateway processing list stranded after a recreate    | Medium                                         | Open; reproduced 13 Dec 2026                                                                                                       | —   | I   | P   | Implementation-stage           |
 | VK-4          | Sign-out leaves a usable session on a write refusal  | Security defect; proposed Medium (owner, D-11) | False success corrected in working tree (14 Dec 2026); cross-instance and durability residuals still open (D-17, D-18); not closed | —   | I   | P   | Implementation-stage           |
-| F-02 (tables) | Tenant-isolation gaps outside F02-S1 to F02-S7       | Stage 1B entry condition 1                     | Open; workstream F02-TI proposed (not approved)                                                                                    | A   | I   | P   | Mandatory                      |
+| F-02 (tables) | Tenant-isolation gaps outside F02-S1 to F02-S7       | Stage 1B entry condition 1                     | Open; implemented and tested (ADR-042, ADR-043); dead letters not isolated; not independently verified                             | A   | I   | P   | Mandatory                      |
 | VK-3          | Issue 8 premise about a Valkey process crash         | Part of VK-1 (High)                            | Corrected (analysis); feeds VK-1                                                                                                   | —   | —   | —   | —                              |
 | N27 (AUD-1)   | Non-interactive platform audit access                | Medium                                         | Open (partly resolved in issue 7)                                                                                                  | —   | I   | P   | Mandatory                      |
 | N28           | Gateway outbox architecture                          | Owner decision                                 | Open; options V and P below                                                                                                        | A   | I   | P   | Mandatory                      |
@@ -556,7 +556,7 @@ approval. It does not mean implemented, tested or closed.
     independently reviewed. D-11 is still open.
 - **Independent review and remediation (14 December 2026, later the same day).** Working tree,
   uncommitted, not yet reviewed. **D-11 (severity) is still open.** Analysis and options:
-  [VK4_REMEDIATION_REVIEW.md](VK4_REMEDIATION_REVIEW.md).
+  `VK4_REMEDIATION_REVIEW.md` (VK-4 work; not on this branch).
   - **Original defect and its correction.** A sign-out made while Valkey refused writes reported
     success (200) and left the session usable. Corrected: sign-out now reports success only on a
     confirmed revocation or a confirmed absence, and otherwise answers 503; the shared marker blocks
@@ -642,8 +642,13 @@ approval. It does not mean implemented, tested or closed.
   unchanged.
 - **Completion (15 December 2026).** Tenant isolation is _Implemented_ and _Tested_: D-9 (ADR-042),
   D-15 (ADR-043), G-6/TI-5 (context foundation in every service schema) and per-issuer offboarding
-  (ADR-041). See [F02_COMPLETION_REPORT.md](F02_COMPLETION_REPORT.md). _Outstanding:_ independent
-  verification and owner ratification of D-9 and D-15. The evidence below is the 13 December baseline.
+  (ADR-041). The evidence below is the 13 December baseline.
+- **Owner decisions (15 December 2026).** D-9 _Approved with conditions_: issuer-service no longer holds
+  the platform login. D-15: the minimum response time was _rejected_ and replaced by an asynchronous
+  workflow. _Outstanding:_ independent verification, approval of the revised D-15, a decision on
+  identity- and audit-service, and **dead letters, which have no tenant isolation and block closure**
+  ([F02_DEAD_LETTER_CUSTODY.md](F02_DEAD_LETTER_CUSTODY.md)). See
+  [F02_COMPLETION_REPORT.md](F02_COMPLETION_REPORT.md).
 - **Evidence.**
   - Code read: migrations, `database/src/roles.ts`, `service-kit/src/data/scope.ts`, and the
     identity and issuer repositories and services.
@@ -984,14 +989,14 @@ fixture that fails it, and an independent reviewer checks the evidence.
 Authorised on 13 December 2026. Digest resolved and verified (7 methods agree): index
 `sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a`, linux/amd64
 `sha256:97c0cbb2…`, linux/arm64/v8 `sha256:f5bcba42…`. The full evidence is in
-[F02_S0_RABBITMQ_DIGEST.md](F02_S0_RABBITMQ_DIGEST.md).
+`F02_S0_RABBITMQ_DIGEST.md` (not on this branch).
 
 **14 December 2026 (D-12 approved and executed):** digest re-resolved unchanged (index bytes
 identical to the stored evidence); `compose.yaml` pinned (working tree, uncommitted); image and
 broker checked; preliminary baseline 26/26 on 4.4.1 in 3 of 3 runs on a quiet host (4.4.0 control
 2 of 2); supplementary 4.4.0 → 4.4.1 upgrade of a consistent disposable volume passed (topology,
 users, permissions, policies, message counts and contents identical; quorum queues healthy). Details:
-[F02_S0_RABBITMQ_DIGEST.md section 7](F02_S0_RABBITMQ_DIGEST.md#7-d-12-execution-14-december-2026).
+`F02_S0_RABBITMQ_DIGEST.md` section 7 (not on this branch).
 
 **F02-S0 is not complete.** Still to do:
 
@@ -1011,26 +1016,26 @@ AM-17 stays open (its criteria pass no earlier than F02-S5).
 
 None of these is approved.
 
-| ID   | Decision                                                                                                                                                                   | Related     |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| D-1  | Gateway outbox: option V, option P or another design, and the per-action failure policy (N28)                                                                              | VK-1, VK-2  |
-| D-2  | Audit-chain recovery for records without envelopes: ACR or another design (N26(j))                                                                                         | RR4b, AC-1  |
-| D-3  | Anchoring design, anchor store and key custody (N26(i))                                                                                                                    | R-3n        |
-| D-4  | Backup and recovery design and recovery point (N26, N17)                                                                                                                   | R-3i        |
-| D-5  | Whether any entry here (in particular VK-1) becomes a Stage 1B entry condition                                                                                             | VK-1, R-3i  |
-| D-6  | Missing-segment authorisation and the amended MS5/MS6 (N29)                                                                                                                | MS-1, MS-2  |
-| D-7  | Non-interactive platform audit access path (N27)                                                                                                                           | AUD-1       |
-| D-8  | Platform evidence and FS-12 re-rating (N15, N25)                                                                                                                           | FS-12       |
-| D-9  | Mechanism for each F02-TI item. **Implemented 14–15 Dec 2026 as ADR-042** (O-A, U-A, platform-wide scope on a separate recorded login); **owner ratification outstanding** | F-02        |
-| D-10 | ~~Authorise ROADMAP F02-S0~~ **Authorised 13 Dec 2026** (kept for history; resolution done)                                                                                | F-02        |
-| D-11 | Severity of VK-4 (proposed distinct identifier D-16, as ADR-039 also has a D-11; not renamed yet)                                                                          | VK-4        |
-| D-12 | ~~Approve the RabbitMQ 4.4.1 pin~~ **Approved 13 Dec 2026; executed 14 Dec (working tree); volume-copy upgrade outstanding**                                               | F-02, AM-17 |
-| D-13 | ~~Authorise the VK-4 correction~~ **Authorised 13 Dec 2026; implemented 13–14 Dec in the working tree (see VK-4)**                                                         | VK-4        |
-| D-14 | Per-action VK-1 failure policy (fail closed: rows 1–3) and accepted risk for each fail-open row (part of D-1)                                                              | VK-1        |
-| D-15 | Whether issuers may learn that an email address exists on the platform. **Implemented 14–15 Dec 2026 as ADR-043: they may not**; **owner ratification outstanding**        | F-02, TI-2  |
-| D-16 | _Proposed identifier only_ for the VK-4 severity decision listed as D-11; nothing decided under it                                                                         | VK-4        |
-| D-17 | _Proposed:_ accept VK-4 residual exposures (a)-(d) with operational controls, or require a mitigation                                                                      | VK-4        |
-| D-18 | _Proposed:_ production Valkey persistence (`WAITAOF`), eviction, replication and gateway ACL                                                                               | VK-4, VK-1  |
+| ID   | Decision                                                                                                                                                                                              | Related     |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| D-1  | Gateway outbox: option V, option P or another design, and the per-action failure policy (N28)                                                                                                         | VK-1, VK-2  |
+| D-2  | Audit-chain recovery for records without envelopes: ACR or another design (N26(j))                                                                                                                    | RR4b, AC-1  |
+| D-3  | Anchoring design, anchor store and key custody (N26(i))                                                                                                                                               | R-3n        |
+| D-4  | Backup and recovery design and recovery point (N26, N17)                                                                                                                                              | R-3i        |
+| D-5  | Whether any entry here (in particular VK-1) becomes a Stage 1B entry condition                                                                                                                        | VK-1, R-3i  |
+| D-6  | Missing-segment authorisation and the amended MS5/MS6 (N29)                                                                                                                                           | MS-1, MS-2  |
+| D-7  | Non-interactive platform audit access path (N27)                                                                                                                                                      | AUD-1       |
+| D-8  | Platform evidence and FS-12 re-rating (N15, N25)                                                                                                                                                      | FS-12       |
+| D-9  | Mechanism for each F02-TI item. **Approved with conditions 15 Dec 2026** (ADR-042). Condition met for issuer-service; identity- and audit-service open                                                | F-02        |
+| D-10 | ~~Authorise ROADMAP F02-S0~~ **Authorised 13 Dec 2026** (kept for history; resolution done)                                                                                                           | F-02        |
+| D-11 | Severity of VK-4 (proposed distinct identifier D-16, as ADR-039 also has a D-11; not renamed yet)                                                                                                     | VK-4        |
+| D-12 | ~~Approve the RabbitMQ 4.4.1 pin~~ **Approved 13 Dec 2026; executed 14 Dec (working tree); volume-copy upgrade outstanding**                                                                          | F-02, AM-17 |
+| D-13 | ~~Authorise the VK-4 correction~~ **Authorised 13 Dec 2026; implemented 13–14 Dec in the working tree (see VK-4)**                                                                                    | VK-4        |
+| D-14 | Per-action VK-1 failure policy (fail closed: rows 1–3) and accepted risk for each fail-open row (part of D-1)                                                                                         | VK-1        |
+| D-15 | Whether issuers may learn that an email address exists on the platform. **They may not** (ADR-043). Timing approach rejected 15 Dec 2026; asynchronous workflow implemented, **approval outstanding** | F-02, TI-2  |
+| D-16 | _Proposed identifier only_ for the VK-4 severity decision listed as D-11; nothing decided under it                                                                                                    | VK-4        |
+| D-17 | _Proposed:_ accept VK-4 residual exposures (a)-(d) with operational controls, or require a mitigation                                                                                                 | VK-4        |
+| D-18 | _Proposed:_ production Valkey persistence (`WAITAOF`), eviction, replication and gateway ACL                                                                                                          | VK-4, VK-1  |
 
 The review packages list further owner decisions (N1–N26) that are not repeated here; their status
 is unchanged and none is approved.
@@ -1089,8 +1094,10 @@ The full design and review trail is outside the repository, in `/workspaces/atla
   added (F02_TI_ASSESSMENT.md §9). No status, severity or decision changed; D-9 and D-15 still open.
 - 15 December 2026, F-02 tenant isolation completed: D-9 and D-15 implemented, G-6 foundation, ADR-041
   completion narrowed to one issuer at a time, and the previously skipped broker-restart, VK-4 and
-  system suites run on isolated infrastructure. The entry stays open until it is independently
-  verified and the owner ratifies D-9 and D-15.
+  system suites run on isolated infrastructure.
+- 15 December 2026, owner decisions on F-02: D-9 approved with conditions, D-15 timing approach rejected.
+  Privileged issuer work moved to `issuer-platform-service`; invitations made asynchronous; dead letters
+  found to have no tenant isolation. The entry stays open.
 
 ## Next steps (exact, each awaiting the authorisation named)
 
@@ -1109,6 +1116,6 @@ authorised and resolved), and its item 5 is done (characterisation tests)._
    can run.
 3. **D-14 / D-1 (owner):** decide the per-action policy (rows 1 to 3 fail closed) and record the
    accepted risk for each fail-open row. The fail-closed reordering does not depend on N28.
-4. **D-9 and D-15 (owner):** ratify, change or reject ADR-042 and ADR-043, after an independent review
-   of the F-02 tenant-isolation change.
+4. **F-02 (owner):** commission the independent review; approve or change the revised ADR-043; decide on
+   the split of identity- and audit-service (ADR-042); authorise the dead-letter isolation slice.
 5. _(done)_ TI-1 to TI-5.

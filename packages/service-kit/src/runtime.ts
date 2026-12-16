@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { serviceCatalog, type ServiceName } from '@atlas/contracts';
+import { platformProcessOwner, serviceCatalog, type ServiceName } from '@atlas/contracts';
 import {
   createLogger,
   createServiceMetrics,
@@ -100,15 +100,17 @@ export async function createService<TShape extends z.ZodRawShape>(
   const catalogue = serviceCatalog[definition.name];
   const connectionName = `${definition.name}@${definition.version}`;
 
-  if (config.DATABASE_URL) {
+  // A privileged process (D-9) has the platform login only, on the schema of the service it works for.
+  const owner = platformProcessOwner(definition.name);
+  const contextSchema = serviceCatalog[owner ?? definition.name].dataStores.postgresSchema;
+  const databaseUrl = owner ? config.PLATFORM_DATABASE_URL : config.DATABASE_URL;
+  if (databaseUrl) {
     infrastructure.postgres = createPostgresConnector({
-      url: config.DATABASE_URL,
+      url: databaseUrl,
       ...(config.PLATFORM_DATABASE_URL ? { platformUrl: config.PLATFORM_DATABASE_URL } : {}),
       applicationName: connectionName,
       logger,
-      ...(catalogue.dataStores.postgresSchema
-        ? { tenantContextSchema: catalogue.dataStores.postgresSchema }
-        : {}),
+      ...(contextSchema ? { tenantContextSchema: contextSchema } : {}),
     });
     readiness.register('postgres', infrastructure.postgres.check);
   }

@@ -151,10 +151,11 @@ describe('F-02 migration verification', () => {
     }
   }, 300_000);
 
-  it('restores the pre-D-9 context function when only the D-9 migration is rolled back', async () => {
+  it('restores the pre-D-9 context function when only the D-9 migrations are rolled back', async () => {
     // Documented consequence (MIGRATION_STRATEGY): rolling back D-9 alone re-opens platform scope
-    // to the ordinary login, so the application must be rolled back with it.
-    await migrate({ databaseUrl: db.migratorUrl, direction: 'down', owner: 'issuer', count: 1 });
+    // to the ordinary login, so the application must be rolled back with it. The newer of the two
+    // is the denial function that the split request process uses.
+    await migrate({ databaseUrl: db.migratorUrl, direction: 'down', owner: 'issuer', count: 2 });
     const functions = await withClient(db.adminUrl, async (client) =>
       (
         await client.query<{ proname: string }>(
