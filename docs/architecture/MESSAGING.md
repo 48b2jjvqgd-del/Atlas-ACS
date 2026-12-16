@@ -4,6 +4,14 @@ Implementation: [`messaging.ts`](../../packages/service-kit/src/messaging.ts) (t
 [`messaging-migration.ts`](../../packages/service-kit/src/messaging-migration.ts) (operator tooling).
 Decision: ADR-038 (DECISIONS.md). Conventions: CONVENTIONS.md, "Asynchronous (RabbitMQ)".
 
+> **This document describes the current implementation.** The owner has approved a future F-02
+> design (ADR-039; ADR-038 amendment for decision D-10): a separate deploy job will declare topology
+> and runtime services will lose configure permission, and custody replay will replace the direct
+> DLQ replay described below. **None of that is implemented**; this document changes only when the
+> corresponding acceptance gates pass (SECURITY_MODEL "F-02 implementation acceptance matrix"). The
+> RabbitMQ 4.4.0 results under "Evidence" remain valid for the current implementation but do not
+> satisfy F-02 gate AM-17, which requires an owner-approved RabbitMQ 4.4.1 digest.
+
 ## Delivery model
 
 - **At least once, never exactly once.** An event can be delivered more than once: a broker restart or

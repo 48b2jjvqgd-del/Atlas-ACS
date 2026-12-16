@@ -36,8 +36,11 @@ auditability are in place and tested. Includes issuer administration and RBAC.
 `main` with merge commit `04f57b26b5db934c7402a484195f87d7c364395e`; all six CI jobs had passed on
 its head (`e5a78d3`, run 44409816635). Merging did **not** resolve the outstanding findings:
 F-02, F-04, F-08 and the shared RabbitMQ credentials remain open and are mandatory Stage 1B entry
-conditions ("Stage 1B entry conditions" below). ADR-024 to ADR-038 remain _Proposed_. **Stage 1B
-has not started.**
+conditions ("Stage 1B entry conditions" below). ADR-024 to ADR-038 remain _Proposed_. The owner
+has approved the F-02 design for dead-letter custody, replay, discard and break-glass retirement
+(ADR-039, _Accepted (design)_, 2026-12-09); it is not implemented, its 22 acceptance gates are open,
+it does not cover `issuer.outbox`, `identity.outbox` or `identity.user_account`, and entry condition
+1 stays open ("F-02 design status and proposed implementation sequence" below). **Stage 1B has not started.**
 
 | #   | Deliverable                                                                                                                                                                                                                                                      | Acceptance evidence                                                                                            |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -92,7 +95,7 @@ anchoring of audit chain heads, session listing per user.
 | Finding                                                                                  | Status                                                                                                                                                                                                                                                                                                                                                                                                                                  | Evidence                                                          |
 | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | F-01 Requirement 9 asks for a RabbitMQ restart mid-flow; only connection loss was tested | **Fixed (Option A, approved): quorum delay queues, at-least-once dead-lettering from delay and main queues, DLQ without delivery limit; versioned (`.v2`) queues with automatic drain of version 1, retirement and rollback tooling (ADR-038, MESSAGING.md).** The restart test reproduced the loss before the fix and passes after it: 10 of 10 consecutive local runs, and in CI run 44400443275 (`a321ff8`, all six jobs successful) | `broker-restart.test.ts`, `messaging-migration.test.ts`           |
-| F-02 RLS coverage overstated                                                             | Documentation corrected (per-table coverage in SECURITY_MODEL). Technical fix **open: Stage 1B entry condition**                                                                                                                                                                                                                                                                                                                        | SECURITY_MODEL "Tenant isolation", DATA_MODEL                     |
+| F-02 RLS coverage overstated                                                             | Documentation corrected (per-table coverage in SECURITY_MODEL). Technical fix **open: Stage 1B entry condition**. Design for dead-letter custody, replay, discard and retirement approved by the owner (ADR-039, 2026-12-09); implementation and all 22 acceptance gates open (SECURITY_MODEL "F-02 implementation acceptance matrix"); `issuer.outbox`, `identity.outbox` and `identity.user_account` remain open                      | SECURITY_MODEL "Tenant isolation", DATA_MODEL                     |
 | F-03 Gateway outbox item stranded after crash + container recreate                       | Open (before production); documented                                                                                                                                                                                                                                                                                                                                                                                                    | SECURITY_MODEL "Audit logging"                                    |
 | F-04 One Valkey credential for every service                                             | Documented as a known limitation. Per-service Valkey ACL users: **open, Stage 1B entry condition**                                                                                                                                                                                                                                                                                                                                      | SECURITY_MODEL                                                    |
 | F-05 Proxy trust covers all private ranges                                               | Open (before production)                                                                                                                                                                                                                                                                                                                                                                                                                | —                                                                 |
@@ -107,6 +110,91 @@ anchoring of audit chain heads, session listing per user.
 | L-5 `PLATFORM_MFA_REQUIRED=false` without an environment guard                           | Fixed: the setting is removed; platform MFA is mandatory in every environment with no kill switch (ADR-030 amendment)                                                                                                                                                                                                                                                                                                                   | `access.test.ts`, `config.test.ts`                                |
 | Session fixation not covered by a test                                                   | Fixed (test only; behaviour unchanged): a planted, live session id is destroyed at sign-in and a fresh id is issued                                                                                                                                                                                                                                                                                                                     | `gateway-sessions.test.ts`                                        |
 | Shared RabbitMQ administrator credentials (ADR-028, ADR-031)                             | **Open: Stage 1B entry condition** (per-service broker users, validated `user-id`, audit-service checks the publisher)                                                                                                                                                                                                                                                                                                                  | SECURITY_MODEL "Known limitations"                                |
+
+### M1: Stage 1A verified in GitHub Codespaces (2026-12-11)
+
+M1 is a verification milestone, not a stage, and adds no functionality. **It does not close, narrow or
+accept any of the four Stage 1B entry conditions or any open finding, and it does not start or
+authorise Stage 1B.** No ADR status changed. M1 is evidence from one successful local Codespace run;
+it does not replace CI evidence or independent security review.
+
+**Objective.** Show that the existing Stage 0 and Stage 1A platform builds, starts and passes its
+full-stack tests in a Codespace, using the existing local PostgreSQL and Keycloak data without a reset.
+
+**Scope.** Startup with `pnpm stack:up`, readiness of every service, Keycloak realm discovery, portal
+and gateway routing, `pnpm test:system` and `pnpm test:e2e:stack`. Out of scope: Stage 1B
+functionality, the entry conditions and production hardening.
+
+**Environment.** Codespace machine `standardLinux32gb` (4 cores, 16 GB RAM, 32 GB disk); Docker
+29.9.2 with containerd 2.4.2; Node.js 24.22.2; pnpm 12.16.1. Built from the working tree at `main`
+`b8f1a2d`, with uncommitted changes only to documentation, `package.json` (one added script, no
+dependency change) and `.devcontainer/devcontainer.json` (not used by the image build).
+`ATLAS_ENV=development`; local `.env` with `RATE_LIMIT_SIGN_IN_MAX=200` (CI uses 500). The migrate job
+reported nothing to do for `audit`, `identity` and `issuer` (all 12 migrations already applied). The
+seed was not run: the synthetic issuers and users were already present and matched the seed files.
+`pnpm identity:reset` was not run: the stored realm matched `atlas-realm.json` (clients, redirect
+URIs, `amr` and `auth_time` mappers, users and client secrets).
+
+**Preparation.** Free disk space was below 0.4 GB. It was recovered without touching named volumes
+or data: Docker build cache, stopped containers, 15 out-of-date ATLAS images, unused anonymous
+volumes and the unused `atlas-acs_redis-data` volume were removed; an unused containerd store left by
+an earlier Docker configuration was moved off the volume; and 81 stale containerd leases left by
+earlier image builds (2026-11-09 to 2026-11-13) were released after checking that none protected a
+running container or a remaining image. Free space before the build: 10.73 GB.
+
+**Results.**
+
+| Check                    | Result                                                                                                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| First `pnpm stack:up`    | Interrupted: the Codespace restarted at 17:47 UTC, about 5 minutes into the build. No cause was established; no out-of-memory record was found                                  |
+| Retry of `pnpm stack:up` | Exit 0 (17:49:38 to 17:55:51 UTC). Minimum free disk space during the build: 5.51 GB                                                                                            |
+| Containers               | 22 running: 21 healthy; Jaeger has no health check. No restarts                                                                                                                 |
+| Service readiness        | `/health/ready` returned 200 on all 13 services (ports 4000 to 4012)                                                                                                            |
+| Keycloak                 | Realm discovery answered on 8180 with issuer `http://localhost:8180/realms/atlas`                                                                                               |
+| Portal and gateway       | Portal served on 8080; `/api/v1/session` without a session returned 401; `/api/v1/auth/login` redirected to Keycloak with callback `http://localhost:8080/api/v1/auth/callback` |
+| `pnpm test:system`       | **43 of 43 tests passed in 10 files** (113 s)                                                                                                                                   |
+| `pnpm test:e2e:stack`    | **5 of 5 browser journeys passed** (34 s), signing in through Keycloak's real login pages, including the one-time code for platform users                                       |
+
+**Verified in M1** (by the passing tests, in this environment): OIDC sign-in with PKCE and the
+gateway session; one-time codes for platform users; permission-driven access and denials; issuer
+registration, lifecycle and versioned configuration; issuer and platform user management; tenant
+isolation at the API (cross-tenant requests return 404); audit recording and hash-chain verification;
+service-to-service tokens; rate limiting; tracing.
+
+**Not verified, and not implemented** (planned for later stages): EMV 3DS messages (AReq/ARes),
+the simulator and Directory Server connectivity, BIN ranges, transaction processing, and the portal
+pages marked as planned (Stages 1B to 5). acs-core, protocol, visa-adapter, mastercard-adapter,
+fraud-engine, compliance-engine, challenge-engine, cardholder-service and reporting-service provide
+health, information and metrics endpoints only.
+
+**Data changes.** No data was reset, truncated or deleted, and no audit record was altered.
+
+- **Delayed synthetic audit events (local test-environment residue).** When audit-service started,
+  it recorded 219 events that had occurred on 2026-11-18 (20:27 to 21:54 UTC) and had waited in the
+  broker since then. Most are synthetic events from local integration-test runs on that day (actions
+  `test.ordering` and `test.resilience`); the rest are `role.permissions.synchronised`,
+  `issuer.created`, `user.invited` and `user.platform-roles.changed`. This is at-least-once delivery
+  after downtime, not a defect. The records remain in the current append-only local audit store;
+  they are local test residue, not platform activity.
+- **Test-generated data.** The test suites added 5 issuers, 7 issuer configuration versions, 4 ATLAS
+  users and 111 audit records, plus 4 Keycloak users and 2 Keycloak credentials. They updated
+  `last_sign_in_at` and `updated_at` for the 11 synthetic demo accounts they signed in as; those
+  accounts' other fields still match the seed file.
+- **Unchanged.** All pre-existing issuers (67), issuer configurations (87), audit records (2,542) and
+  Keycloak users (45) are identical to their state before M1. The local database already held
+  synthetic data from earlier test runs.
+
+**Disk after M1.** 5.2 GB free; Docker build cache 4.38 GB, of which 3.74 GB is reclaimable.
+
+**Limitations.** One successful local, non-production Codespace run, not independently reviewed.
+Container ports bind to `127.0.0.1`. Signing in from a local browser through VS Code port forwarding
+was not part of M1: it requires ports 8080 and 8180 to be forwarded to the same local port numbers.
+37 containerd leases were kept because their ownership was ambiguous.
+
+**Evidence locations.** Run logs (`stack:up`, disk monitoring, both test suites and the data
+fingerprints) are in the Codespace at `/home/codespace/.cache/atlas-m1/`; browser screenshots are in
+`tests/e2e/screenshots/` (git-ignored). Both are local to the Codespace, outside the repository, and
+are lost if the Codespace is deleted.
 
 ## Stage 1B — ACS protocol foundation and simulated Visa/Mastercard DS connectivity
 
@@ -196,6 +284,55 @@ Stage 1B, and does not resolve or accept these findings.
    - Producer identity and message provenance validated, not taken from self-declared metadata:
      validated `user-id`, and audit-service accepts an event only from its authenticated producer.
    - Automated tests for all of the above.
+
+**F-02 design status and proposed implementation sequence.**
+
+**Approved design, not implemented.** On 2026-12-09 the owner approved the F-02 design for
+dead-letter custody, replay, discard, the offboarding decision and break-glass retirement (ADR-039,
+_Accepted (design)_; decisions D-1 to D-11). Approval rules: replay is two-person in production and
+single-person only in non-production; discard, the offboarding decision and retirement are two-person
+in every environment. Nothing is implemented, all 22 acceptance gates (SECURITY_MODEL "F-02
+implementation acceptance matrix") are open, and entry condition 1 stays **open**.
+
+**Not covered by ADR-039 (still open within entry condition 1).** `issuer.outbox`, `identity.outbox`
+and `identity.user_account` still have no tenant-isolation control. Their design (the mechanism
+decision above), catalogue entries, database-enforced controls and cross-tenant tests are all
+outstanding and need their own owner-approved decision. Earlier investigation of these tables is not
+an approved design.
+
+**Current offboarding behaviour.** Issuer offboarding is a single-person operation today: one user
+holding `issuer.status.manage` sets the status to `offboarded`. The approved design requires a
+two-person offboarding decision in every environment; it is not enforced until F02-S6 and its gates
+(AM-13, AM-18) pass.
+
+**Proposed implementation sequence (summary).** Design decisions D-1 to D-11 are owner-approved;
+this implementation sequence is a **proposal awaiting separate owner approval**. The detail is in the
+proposed F-02 implementation plan, outside the repository. The activities are named F02-S0 to
+F02-S7 to distinguish them from the ATLAS stages (Stage 2 to Stage 7 below are unrelated). Each
+activity requires explicit owner authorisation before work on it begins, and must present passing
+evidence for its gates before the next one starts; approval of the sequence would not by itself
+authorise any activity. None has started.
+
+| Activity                                 | Purpose                                                                                                                                                     | Depends on                                                       | Gate groups                                     |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------------------------- |
+| F02-S0 Preconditions                     | Resolve and verify the RabbitMQ 4.4.1 digest, present it for owner approval, then pin it; run the existing broker tests on it as a **preliminary baseline** | owner approval of the digest; authorisation of the config change | preliminary baseline only; **AM-17 stays open** |
+| F02-S1 Digest and catalogue foundations  | RFC 8785 digest module, custody roles and schema, catalogue test coverage                                                                                   | F02-S0                                                           | AM-04, AM-05, AM-15, AM-21                      |
+| F02-S2 Custody core                      | Custody tables, state machine, replay limit, definer functions                                                                                              | F02-S1                                                           | AM-01, AM-02, AM-08, AM-09, AM-21               |
+| F02-S3 Requests and approvals            | Digest-bound requests, approval rules, `auth_time` freshness, `hwk` mapping                                                                                 | F02-S2                                                           | AM-03, AM-06, AM-13 (replay), AM-14             |
+| F02-S4 Broker identity and topology      | Per-service broker users (contributes to entry condition 4; does not by itself close it), validated `user-id`, topology deploy job                          | F02-S0                                                           | AM-16, AM-19, AM-20                             |
+| F02-S5 Ingest and executor               | DLQ-to-custody ingest, replay executor, end-to-end crash and idempotency tests                                                                              | F02-S3, F02-S4                                                   | AM-07, AM-10, AM-22; AM-17 earliest             |
+| F02-S6 Retention, discard and retirement | Retention, two-person discard, two-person offboarding decision, break-glass retirement                                                                      | F02-S5                                                           | AM-11, AM-12, AM-13, AM-18                      |
+| F02-S7 Closing review                    | Full gate re-run on one commit, evidence pack, independent review                                                                                           | F02-S0 to F02-S6                                                 | all 22 gates                                    |
+
+AM-17 (broker evidence on the owner-approved RabbitMQ 4.4.1 digest) passes only when every broker
+gate, including the F02-S4 and F02-S5 isolation and adversarial tests, has passed on that digest. The
+existing RabbitMQ 4.4.0 evidence remains valid for the current implementation but does not satisfy
+AM-17. Completing F02-S0 to F02-S7 would meet only the custody, replay and retirement part of entry
+condition 1; the three tables above and entry conditions 2 to 4 have their own requirements.
+F02-S4 contributes to entry condition 4 but does not by itself close it: entry condition 4 closes
+only when every requirement listed under it has been implemented, tested and independently
+reviewed. F02-S3 also needs the owner's decision on the approval freshness limit, which is still
+open (SECURITY_MODEL "F-02 implementation acceptance matrix").
 
 **Deferred to production hardening** (documented, not Stage 1B entry conditions):
 

@@ -36,6 +36,7 @@
     "infra:down": "docker compose down",
     "stack:up": "docker compose --profile services up -d --build --wait",
     "stack:down": "docker compose --profile services --profile identity down",
+    "docker:clean": "docker builder prune --force --keep-storage 2GB && docker image prune --force",
     "identity:reset": "node scripts/identity-reset.mjs",
     "demo:credentials": "node scripts/demo-credentials.mjs"
   },
