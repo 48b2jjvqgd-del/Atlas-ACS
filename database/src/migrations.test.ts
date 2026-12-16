@@ -216,7 +216,16 @@ describe('tenant-context foundation (G-6) and SECURITY DEFINER hygiene', () => {
             `REVOKE (ALL|EXECUTE) ON FUNCTION ${name!.replace('.', '\\.')}\\([^)]*\\) FROM PUBLIC`,
           ).test(part);
           const replacing = definition.startsWith('CREATE OR REPLACE') && revoked.has(name!);
-          expect(here || replacing, `${name}: EXECUTE revoked from PUBLIC`).toBe(true);
+          // Applied before this rule covered them (F-08); a later migration revokes them.
+          const later =
+            [
+              'identity.issuer_administrator_assignment_removed',
+              'identity.issuer_administrator_deactivated',
+            ].includes(name!) &&
+            ups
+              .slice(index + 1)
+              .some((sql) => sql.includes(`REVOKE ALL ON FUNCTION ${name}() FROM PUBLIC`));
+          expect(here || replacing || later, `${name}: EXECUTE revoked from PUBLIC`).toBe(true);
         }
       }
     });

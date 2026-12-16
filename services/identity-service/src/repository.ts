@@ -203,7 +203,8 @@ async function principalForUser(client: Queryable, row: UserRow): Promise<Princi
 export async function recordSignIn(client: Queryable, subject: string): Promise<void> {
   await client.query(
     `UPDATE identity.user_account
-        SET last_sign_in_at = now(), status = CASE WHEN status = 'invited' THEN 'active' ELSE status END
+        SET last_sign_in_at = greatest(last_sign_in_at, now()),
+            status = CASE WHEN status = 'invited' THEN 'active' ELSE status END
       WHERE idp_subject = $1 AND status <> 'disabled'`,
     [subject],
   );
@@ -321,6 +322,59 @@ export async function countActiveSuperAdmins(
     [excluding ?? null],
   );
   return Number(result.rows[0]?.count ?? 0);
+}
+
+/** The built-in role an issuer must always keep one active holder of (F-08, ADR-036). */
+export const ISSUER_ADMINISTRATOR = 'issuer-administrator';
+
+/**
+ * An issuer administrator counts only once the issuer sees them as active: signed in since joining
+ * this issuer (the rule of `tenantUserView`). Counting somebody who was only invited would tell the
+ * issuer whether their account already existed (D-15). The database uses the same condition
+ * (identity.issuer_sees_active_administrator).
+ */
+const activeAdministrator = `a.role_key = '${ISSUER_ADMINISTRATOR}' AND u.status = 'active'
+        AND u.last_sign_in_at >= a.member_since`;
+
+/**
+ * Active holders of `issuer-administrator` in one issuer, optionally excluding one user. The
+ * database enforces the same rule at commit (constraint `issuer_last_administrator`); this is the
+ * service's own check, which gives a clear refusal before anything is written.
+ */
+export async function countActiveIssuerAdministrators(
+  client: Queryable,
+  tenantId: string,
+  excluding?: string,
+): Promise<number> {
+  const result = await client.query<{ count: string }>(
+    `SELECT count(*)::text AS count FROM identity.tenant_role_assignment a
+       JOIN identity.user_account u ON u.id = a.user_id
+      WHERE a.tenant_id = $1 AND ${activeAdministrator}
+        AND ($2::uuid IS NULL OR u.id <> $2::uuid)`,
+    [tenantId, excluding ?? null],
+  );
+  return Number(result.rows[0]?.count ?? 0);
+}
+
+/** Whether this user is, as the issuer sees it, one of its active administrators. */
+export async function isActiveIssuerAdministrator(
+  client: Queryable,
+  tenantId: string,
+  userId: string | null,
+): Promise<boolean> {
+  const result = await client.query(
+    `SELECT 1 FROM identity.tenant_role_assignment a
+       JOIN identity.user_account u ON u.id = a.user_id
+      WHERE a.tenant_id = $1 AND a.user_id = $2 AND ${activeAdministrator}`,
+    [tenantId, userId],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/** True for the database's refusal of a change that leaves an issuer without an administrator. */
+export function isLastIssuerAdministratorViolation(error: unknown): error is { detail?: string } {
+  const e = error as { code?: string; constraint?: string } | null;
+  return e?.code === '23514' && e.constraint === 'issuer_last_administrator';
 }
 
 interface TenantUserRow extends UserRow {

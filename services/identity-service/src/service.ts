@@ -15,10 +15,11 @@ import {
   updateRoleBodySchema,
   userParamsSchema,
   successEnvelope,
+  type Permission,
   type Principal,
   type SuccessEnvelope,
 } from '@atlas/contracts';
-import { booleanStringSchema, positiveIntSchema, z } from '@atlas/schemas';
+import { booleanStringSchema, positiveIntSchema, tenantIdSchema, z } from '@atlas/schemas';
 import {
   accessDeniedEntry,
   createAuditWriter,
@@ -202,12 +203,22 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         displayName: request.principal!.displayName,
       });
 
-      /** Refuses (and audits) a change that would hand out or remove privileges the caller lacks. */
+      /**
+       * Refuses (and audits, in the issuer's trail when there is one) a change that would hand out
+       * or remove privileges the caller lacks, change the caller's own privileges, leave an issuer
+       * without an active administrator, or administer an offboarded issuer's memberships.
+       */
       async function denyEscalation(
         request: FastifyRequest,
-        reason: 'privilege-ceiling' | 'self-change',
+        reason:
+          | 'privilege-ceiling'
+          | 'self-change'
+          | 'last-issuer-administrator'
+          | 'last-platform-super-admin'
+          | 'issuer-offboarded',
         detail: string,
         tenantId?: string,
+        extra: Record<string, string> = {},
       ): Promise<never> {
         await audit
           .recordDetached(pool, request.correlationId, {
@@ -219,12 +230,92 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
               id: `${request.method} ${request.routeOptions.url ?? 'unmatched'}`.slice(0, 128),
             },
             outcome: 'denied',
-            metadata: { reason, method: request.method },
+            metadata: { ...extra, reason, method: request.method },
           })
           .catch((error: unknown) =>
             request.log.error({ error }, 'failed to record access-denied event'),
           );
-        throw new AtlasError(reason === 'self-change' ? 'CONFLICT' : 'FORBIDDEN', { detail });
+        throw new AtlasError(reason === 'privilege-ceiling' ? 'FORBIDDEN' : 'CONFLICT', { detail });
+      }
+
+      /**
+       * Issuer-role privilege ceiling (F-08, ADR-036 rule 1): every permission of every role given
+       * or taken away must be one the caller holds for this issuer: their own membership plus
+       * their platform-wide permissions (after the MFA rule). Platform users who have taken control
+       * of the issuer (ADR-040) are no exception; take control grants nothing.
+       */
+      async function assertWithinIssuerCeiling(
+        request: FastifyRequest,
+        client: PoolClient,
+        tenantId: string,
+        roles: Iterable<string>,
+        what: string,
+      ) {
+        const required = await permissionsOfRoles(client, roles);
+        const missing = [...required]
+          .filter((permission) => !request.authz!.can(permission as Permission, tenantId))
+          .sort();
+        if (missing.length > 0) {
+          await denyEscalation(
+            request,
+            'privilege-ceiling',
+            `${what} needs permissions you do not hold in this issuer: ${missing.join(', ')}`,
+            tenantId,
+            { missingPermissions: missing.join(' ').slice(0, 500) },
+          );
+        }
+      }
+
+      /**
+       * Last active issuer administrator (F-08, ADR-036 rule 3): nobody, platform users included,
+       * may remove, demote or disable it. `userId` is losing the role (or being disabled).
+       */
+      async function assertIssuerKeepsAdministrator(
+        request: FastifyRequest,
+        client: PoolClient,
+        tenantId: string,
+        userId: string,
+      ) {
+        if ((await repo.countActiveIssuerAdministrators(client, tenantId, userId)) === 0) {
+          await denyEscalation(
+            request,
+            'last-issuer-administrator',
+            lastAdministratorDetail,
+            tenantId,
+            {
+              source: 'service',
+            },
+          );
+        }
+      }
+
+      const lastAdministratorDetail =
+        'An issuer must keep at least one active Issuer Administrator: assign another first';
+
+      /**
+       * Runs a membership change; if the database refuses it at commit because the issuer would be
+       * left without an active administrator (a concurrent change won the race), audits and refuses
+       * it exactly as the service check does.
+       */
+      async function guardLastAdministrator<T>(
+        request: FastifyRequest,
+        work: () => Promise<T>,
+      ): Promise<T> {
+        try {
+          return await work();
+        } catch (error) {
+          if (repo.isLastIssuerAdministratorViolation(error)) {
+            const tenantId = tenantIdSchema.safeParse(error.detail);
+            await denyEscalation(
+              request,
+              'last-issuer-administrator',
+              lastAdministratorDetail,
+              tenantId.success ? tenantId.data : undefined,
+              { source: 'database' },
+            );
+          }
+          throw error;
+        }
       }
 
       /**
@@ -630,14 +721,14 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
           }
           // Authorising this needs the user's memberships in every issuer, so it is a declared
           // platform-wide operation (reason identity.account-status), whoever the caller is.
-          const user = await inPlatformScope(
-            pool,
-            platform(request, 'identity.account-status'),
-            async (client) => {
+          const user = await guardLastAdministrator(request, () =>
+            inPlatformScope(pool, platform(request, 'identity.account-status'), async (client) => {
               const user = await repo.findUser(client, userId);
               if (!user) throw new AtlasError('NOT_FOUND');
-              // Platform users are managed by platform user administrators; issuer users by those
-              // who manage users in *every* issuer the user belongs to.
+              // An account's status affects everything it holds. Platform roles need a platform
+              // user administrator within the platform ceiling; every issuer membership needs
+              // issuer.users.manage in that issuer and the issuer-role ceiling there (F-08),
+              // whether or not the account also holds platform roles.
               const platformRoles = await repo.platformRolesOf(client, userId);
               const tenants = await repo.tenantsOf(client, userId);
               // D-15: a caller who could manage this account in no context at all is told the same
@@ -658,14 +749,34 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
                 );
                 if (body.status === 'disabled' && platformRoles.includes('platform-super-admin')) {
                   if ((await repo.countActiveSuperAdmins(client, userId)) === 0) {
-                    throw new AtlasError('CONFLICT', {
-                      detail: 'At least one active Platform Super Admin must remain',
-                    });
+                    await denyEscalation(
+                      request,
+                      'last-platform-super-admin',
+                      'At least one active Platform Super Admin must remain',
+                    );
                   }
                 }
               } else {
                 for (const tenantId of tenants)
                   await request.authorize('issuer.users.manage', tenantId);
+              }
+              for (const tenantId of tenants) {
+                await request.authorize('issuer.users.manage', tenantId);
+                // Disabling or re-enabling takes away or gives back every role the user holds.
+                await assertWithinIssuerCeiling(
+                  request,
+                  client,
+                  tenantId,
+                  await repo.tenantRolesOf(client, userId, tenantId),
+                  body.status === 'disabled' ? 'Disabling this user' : 'Enabling this user',
+                );
+              }
+              // Whoever the caller is, an issuer's last active administrator stays enabled.
+              if (body.status === 'disabled' && user.status === 'active') {
+                for (const tenantId of tenants) {
+                  if (await repo.isActiveIssuerAdministrator(client, tenantId, userId))
+                    await assertIssuerKeepsAdministrator(request, client, tenantId, userId);
+                }
               }
               await repo.setUserStatus(client, userId, body.status);
               await audit.record(client, request.correlationId, {
@@ -681,7 +792,7 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
                 reason: body.reason,
               });
               return user;
-            },
+            }),
           );
           // The identity provider is updated after commit: a disabled ATLAS account already has no
           // permissions, so a provider failure cannot leave access open.
@@ -743,14 +854,19 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
               tenantId,
             );
           }
-          if (!(await tenantAcceptsUsers(tenantId, request.correlationId))) {
-            throw new AtlasError('CONFLICT', {
-              detail: 'Users cannot be added to an offboarded issuer',
-            });
-          }
+          await assertMembershipNotFrozen(request, tenantId);
           const requested = [...new Set(body.roles)].sort();
           await inScope(pool, tenantScope(tenantId), async (client) => {
             await assertRolesHaveScope(client, requested, 'tenant');
+            // Every role asked for must be within the caller's ceiling for this issuer (F-08). It
+            // depends on the request only, so it discloses nothing about the account (D-15).
+            await assertWithinIssuerCeiling(
+              request,
+              client,
+              tenantId,
+              requested,
+              'Granting these roles',
+            );
             // Someone this issuer already sees as a member: nothing to find out, add the roles.
             const member = await repo.findTenantUserByEmail(client, tenantId, body.email);
             let id: string;
@@ -822,46 +938,61 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
           if (userId === actorId(request)) {
             throw new AtlasError('CONFLICT', { detail: 'You cannot change your own roles' });
           }
-          const result = await inScope(pool, tenantScope(tenantId), async (client) => {
-            const after = [...new Set(roles)].sort();
-            // The id of an invitation, until the person signs in; then the id of the user.
-            const invitation = await invitations.find(client, tenantId, userId);
-            const listed = await repo.findTenantUser(client, tenantId, userId);
-            if (!invitation && !listed) throw new AtlasError('NOT_FOUND');
-            await refuseOwnInvitation(request, invitation, tenantId);
-            await assertRolesHaveScope(client, roles, 'tenant');
-            const before = invitation?.roles ?? listed!.roles;
-            const email = invitation?.email ?? listed!.email;
-            const changedInvitation = invitation
-              ? await invitations.changeRoles(
-                  client,
-                  invitation,
-                  after,
-                  actorId(request),
-                  request.correlationId,
-                )
-              : undefined;
-            if (!invitation) {
-              await repo.replaceTenantRoles(client, userId, tenantId, after, actorId(request));
-              await invitations.closeFor(client, tenantId, userId);
-            }
-            await audit.record(client, request.correlationId, {
-              actor: {
-                type: 'user',
-                id: actorId(request),
-                displayName: request.principal!.displayName,
-              },
-              tenantId,
-              action: 'user.tenant-roles.changed',
-              resource: { type: 'user', id: userId, name: email },
-              outcome: 'success',
-              changes: [{ field: 'roles', before: before.join(' '), after: after.join(' ') }],
-            });
-            // As this issuer sees the member (D-15).
-            return changedInvitation
-              ? invitations.invitationView(changedInvitation)
-              : (await repo.findTenantUser(client, tenantId, userId))!;
-          });
+          await assertMembershipNotFrozen(request, tenantId);
+          const result = await guardLastAdministrator(request, () =>
+            inScope(pool, tenantScope(tenantId), async (client) => {
+              const after = [...new Set(roles)].sort();
+              // The id of an invitation, until the person signs in; then the id of the user.
+              const invitation = await invitations.find(client, tenantId, userId);
+              const listed = await repo.findTenantUser(client, tenantId, userId);
+              if (!invitation && !listed) throw new AtlasError('NOT_FOUND');
+              await refuseOwnInvitation(request, invitation, tenantId);
+              await assertRolesHaveScope(client, roles, 'tenant');
+              const before = invitation?.roles ?? listed!.roles;
+              const email = invitation?.email ?? listed!.email;
+              // Every role given or taken away must be within the caller's ceiling (F-08).
+              const added = after.filter((role) => !before.includes(role));
+              const removed = before.filter((role) => !after.includes(role));
+              await assertWithinIssuerCeiling(
+                request,
+                client,
+                tenantId,
+                [...added, ...removed],
+                'Changing these roles',
+              );
+              if (removed.includes(repo.ISSUER_ADMINISTRATOR))
+                await assertNotLastAdministrator(request, client, tenantId, invitation, userId);
+              const changedInvitation = invitation
+                ? await invitations.changeRoles(
+                    client,
+                    invitation,
+                    after,
+                    actorId(request),
+                    request.correlationId,
+                  )
+                : undefined;
+              if (!invitation) {
+                await repo.replaceTenantRoles(client, userId, tenantId, after, actorId(request));
+                await invitations.closeFor(client, tenantId, userId);
+              }
+              await audit.record(client, request.correlationId, {
+                actor: {
+                  type: 'user',
+                  id: actorId(request),
+                  displayName: request.principal!.displayName,
+                },
+                tenantId,
+                action: 'user.tenant-roles.changed',
+                resource: { type: 'user', id: userId, name: email },
+                outcome: 'success',
+                changes: [{ field: 'roles', before: before.join(' '), after: after.join(' ') }],
+              });
+              // As this issuer sees the member (D-15).
+              return changedInvitation
+                ? invitations.invitationView(changedInvitation)
+                : (await repo.findTenantUser(client, tenantId, userId))!;
+            }),
+          );
           return { data: result, meta: meta(request) };
         },
       );
@@ -881,32 +1012,45 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
               detail: 'You cannot remove yourself from an issuer',
             });
           }
-          await inScope(pool, tenantScope(tenantId), async (client) => {
-            const invitation = await invitations.find(client, tenantId, userId);
-            const listed = await repo.findTenantUser(client, tenantId, userId);
-            if (!invitation && !listed) throw new AtlasError('NOT_FOUND');
-            await refuseOwnInvitation(request, invitation, tenantId);
-            const before = invitation?.roles ?? listed!.roles;
-            const email = invitation?.email ?? listed!.email;
-            if (invitation) {
-              await invitations.withdraw(client, invitation);
-            } else {
-              await repo.replaceTenantRoles(client, userId, tenantId, [], actorId(request));
-              await invitations.closeFor(client, tenantId, userId);
-            }
-            await audit.record(client, request.correlationId, {
-              actor: {
-                type: 'user',
-                id: actorId(request),
-                displayName: request.principal!.displayName,
-              },
-              tenantId,
-              action: 'user.tenant-membership.removed',
-              resource: { type: 'user', id: userId, name: email },
-              outcome: 'success',
-              changes: [{ field: 'roles', before: before.join(' '), after: null }],
-            });
-          });
+          await assertMembershipNotFrozen(request, tenantId);
+          await guardLastAdministrator(request, () =>
+            inScope(pool, tenantScope(tenantId), async (client) => {
+              const invitation = await invitations.find(client, tenantId, userId);
+              const listed = await repo.findTenantUser(client, tenantId, userId);
+              if (!invitation && !listed) throw new AtlasError('NOT_FOUND');
+              await refuseOwnInvitation(request, invitation, tenantId);
+              const before = invitation?.roles ?? listed!.roles;
+              const email = invitation?.email ?? listed!.email;
+              // Removing someone takes away every role they hold here (F-08).
+              await assertWithinIssuerCeiling(
+                request,
+                client,
+                tenantId,
+                before,
+                'Removing this user',
+              );
+              if (before.includes(repo.ISSUER_ADMINISTRATOR))
+                await assertNotLastAdministrator(request, client, tenantId, invitation, userId);
+              if (invitation) {
+                await invitations.withdraw(client, invitation);
+              } else {
+                await repo.replaceTenantRoles(client, userId, tenantId, [], actorId(request));
+                await invitations.closeFor(client, tenantId, userId);
+              }
+              await audit.record(client, request.correlationId, {
+                actor: {
+                  type: 'user',
+                  id: actorId(request),
+                  displayName: request.principal!.displayName,
+                },
+                tenantId,
+                action: 'user.tenant-membership.removed',
+                resource: { type: 'user', id: userId, name: email },
+                outcome: 'success',
+                changes: [{ field: 'roles', before: before.join(' '), after: null }],
+              });
+            }),
+          );
           reply.status(204);
         },
       );
@@ -983,6 +1127,40 @@ export function createIdentityService(dependencies: IdentityServiceDependencies 
         const row = await repo.findUser(client, id);
         if (!row) throw new Error('user is not visible in the current tenant context');
         return row;
+      }
+
+      /**
+       * An offboarded issuer's memberships are frozen (F-08, ADR-036 rule 5); exceptional recovery
+       * needs a separately authorised mechanism, which does not exist. While offboarding is only
+       * pending (`offboarding`, cancellable) memberships are administered normally.
+       */
+      async function assertMembershipNotFrozen(request: FastifyRequest, tenantId: string) {
+        if (!(await tenantAcceptsUsers(tenantId, request.correlationId))) {
+          await denyEscalation(
+            request,
+            'issuer-offboarded',
+            'Memberships of an offboarded issuer cannot be changed',
+            tenantId,
+          );
+        }
+      }
+
+      /**
+       * Refuses to take the administrator role from an issuer's last active administrator. The same
+       * statement runs for an invitation and for a member. Somebody who was only invited is never an
+       * active administrator, whether or not they had an account, so withdrawing or changing an
+       * invitation gives the same answer either way (D-15).
+       */
+      async function assertNotLastAdministrator(
+        request: FastifyRequest,
+        client: PoolClient,
+        tenantId: string,
+        invitation: invitations.Invitation | undefined,
+        userId: string,
+      ) {
+        const memberId = invitation ? invitation.user_id : userId;
+        if (await repo.isActiveIssuerAdministrator(client, tenantId, memberId))
+          await assertIssuerKeepsAdministrator(request, client, tenantId, memberId!);
       }
 
       /** Whether the issuer exists and is not offboarded (asked of its owner, issuer-service). */

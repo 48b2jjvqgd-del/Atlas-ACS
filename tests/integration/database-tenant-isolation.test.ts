@@ -993,6 +993,8 @@ describe('isolation catalogue', () => {
     // Each runs with the owner's rights, bypassing RLS: begin_tenant_context, begin_platform_context
     // and the two accessors touch only the caller's own context row (and the access log);
     // user_directory_lookup returns one id for one exact email and needs a declared context;
+    // the two issuer_administrator_* trigger functions count an issuer's administrators at commit and
+    // cannot be called directly (F-08);
     // append_platform_denial appends one tenantless access-denied event of issuer-service.
     const reviewed = [
       'begin_platform_context',
@@ -1018,6 +1020,8 @@ describe('isolation catalogue', () => {
     expect(definers.rows.map((r) => r.name)).toEqual(
       [
         ...foundationSchemas.flatMap((schema) => reviewed.map((name) => `${schema}.${name}`)),
+        'identity.issuer_administrator_assignment_removed',
+        'identity.issuer_administrator_deactivated',
         'identity.user_directory_lookup',
         'issuer.append_platform_denial',
       ].sort(),

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { Permission, Principal } from '@atlas/contracts';
+import { systemRoles, type Permission, type Principal } from '@atlas/contracts';
 import { processDueInvitations } from '@atlas/identity-service/invitations';
 import { createIdentityService } from '@atlas/identity-service/service';
 import { createLogger } from '@atlas/observability';
@@ -72,6 +72,14 @@ const logger = createLogger({
 const processInvitations = () =>
   processDueInvitations({ pool: worker.pool, idp, tenantAcceptsUsers: async () => true, logger });
 
+// Enough to hand out the roles used here: the issuer-role ceiling (F-08) is tested elsewhere.
+const administratorPermissions = [
+  ...new Set([
+    ...systemRoles['issuer-administrator'].permissions,
+    ...systemRoles['reporting-user'].permissions,
+  ]),
+] as Permission[];
+
 const actors: Record<string, Principal> = {
   [ids.adminA]: principal({
     userId: ids.adminA,
@@ -80,7 +88,7 @@ const actors: Record<string, Principal> = {
       {
         tenantId: TENANT_A,
         roles: ['issuer-administrator'],
-        permissions: ['issuer.read', 'issuer.users.read', 'issuer.users.manage'] as Permission[],
+        permissions: administratorPermissions,
       },
     ],
   }),
@@ -91,7 +99,7 @@ const actors: Record<string, Principal> = {
       {
         tenantId: TENANT_C,
         roles: ['issuer-administrator'],
-        permissions: ['issuer.read', 'issuer.users.read', 'issuer.users.manage'] as Permission[],
+        permissions: administratorPermissions,
       },
     ],
   }),
