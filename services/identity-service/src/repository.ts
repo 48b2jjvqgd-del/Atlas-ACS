@@ -298,6 +298,35 @@ export async function countActiveSuperAdmins(
   return Number(result.rows[0]?.count ?? 0);
 }
 
+/** The built-in role an issuer must always keep one active holder of (F-08, ADR-036). */
+export const ISSUER_ADMINISTRATOR = 'issuer-administrator';
+
+/**
+ * Active holders of `issuer-administrator` in one issuer, optionally excluding one user. The
+ * database enforces the same rule at commit (constraint `issuer_last_administrator`); this is the
+ * service's own check, which gives a clear refusal before anything is written.
+ */
+export async function countActiveIssuerAdministrators(
+  client: Queryable,
+  tenantId: string,
+  excluding?: string,
+): Promise<number> {
+  const result = await client.query<{ count: string }>(
+    `SELECT count(*)::text AS count FROM identity.tenant_role_assignment a
+       JOIN identity.user_account u ON u.id = a.user_id
+      WHERE a.tenant_id = $1 AND a.role_key = $2 AND u.status = 'active'
+        AND ($3::uuid IS NULL OR u.id <> $3::uuid)`,
+    [tenantId, ISSUER_ADMINISTRATOR, excluding ?? null],
+  );
+  return Number(result.rows[0]?.count ?? 0);
+}
+
+/** True for the database's refusal of a change that leaves an issuer without an administrator. */
+export function isLastIssuerAdministratorViolation(error: unknown): error is { detail?: string } {
+  const e = error as { code?: string; constraint?: string } | null;
+  return e?.code === '23514' && e.constraint === 'issuer_last_administrator';
+}
+
 export async function listTenantUsers(client: Queryable, tenantId: string): Promise<TenantUser[]> {
   const result = await client.query<UserRow & { roles: string[]; tenant_id: string }>(
     `SELECT ${userColumns}, a.tenant_id, array_agg(a.role_key ORDER BY a.role_key) AS roles
