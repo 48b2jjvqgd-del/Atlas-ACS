@@ -1,126 +1,179 @@
 # F-02 tenant-isolation completion report
 
-**Date:** 15 December 2026. **Branch:** `security/f02-tenant-isolation`, based on `97d4eb2` (pull
-request #33). **Readers:** the owner, and whoever carries out the independent verification.
+Written for: the owner, who decides on closure, and the independent reviewer.
 
-**Position.** Tenant isolation in the database is _Implemented_ and _Tested_. It is not _Independently
-verified_ and not _Approved_. Stage 1B entry condition 1 also contains the dead-letter custody design
-(ADR-039), which is _Not implemented_. **F-02 remains open.**
+**Date:** 16 December 2026. **Branch:** `security/f02-tenant-isolation`, local only. **Code:** `8a1a997`, then
+`8a541c0`; later commits hold only documents and evidence.
 
-## Status by item
+## Recommendation
 
-| Item                                              | Status              | Outstanding                                  | Where                                                                              |
-| ------------------------------------------------- | ------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------- |
-| RLS on both outboxes and the user directory       | Implemented, Tested | Independent verification                     | migrations `*_outbox-tenant-isolation.sql`, `*_user-directory-isolation.sql`       |
-| D-9: platform-wide scope as an audited capability | Implemented, Tested | Independent verification, owner ratification | [ADR-042](../decisions/DECISIONS.md), migrations `*_platform-scope-capability.sql` |
-| D-15: invitations do not disclose accounts        | Implemented, Tested | Independent verification, owner ratification | [ADR-043](../decisions/DECISIONS.md)                                               |
-| Privileged-access review                          | Implemented, Tested | Independent verification                     | [register](SECURITY_MODEL.md#privileged-access-register-d-9)                       |
-| G-6: tenant context in the six other schemas      | Implemented, Tested | Independent verification                     | [developer guide](TENANT_ISOLATION_GUIDE.md)                                       |
-| ADR-041: offboarding completes issuer by issuer   | Implemented, Tested | Independent verification                     | `completeDueOffboardings` in `services/issuer-service/src/service.ts`              |
-| ADR-039: dead-letter custody (G-8), 22 gates      | Not implemented     | Everything                                   | [acceptance matrix](SECURITY_MODEL.md#f-02-implementation-acceptance-matrix)       |
+**Do not close F-02 and do not release this branch yet.** The database isolation, the D-9 split for
+issuer-service and the new invitation workflow are implemented, and all tests pass. Four things still block
+closure:
 
-## What changed
+1. **Dead letters have no tenant isolation.** The work needs your authorisation.
+2. **Nobody independent has reviewed the change.**
+3. **The revised ADR-043 needs your approval**, and you need to decide whether identity-service and
+   audit-service may keep both database logins.
+4. **The dependency audit fails until pull request #35 is merged**, and GitHub CI has not run on this branch.
 
-- **Platform-wide scope (D-9).** The ordinary service login can declare tenant scope only. Platform-wide
-  scope needs a separate login (issuer, identity and audit have one), a reason from a catalogue that
-  only a migration can change, and a correlation id. It lasts for one transaction. The database
-  records each committed use; the services cannot read or change that record.
-- **Invitations (D-15).** The status, body, audit entries and minimum response time are the same
-  whether the address is new, belongs to another issuer or the platform, or is disabled. Until a
-  person signs in after joining, the issuer sees the email as their name and the status `invited`.
-- **Privileged access.** Ten reasons remain. The code, the type, the database catalogue and the
-  register must agree, or a test fails.
-- **Future schemas (G-6).** The schemas of acs, fraud, compliance, challenge, cardholder and reporting
-  have the tenant-context functions before they have tables. A table that is not classified, or lacks
-  its recorded control, fails the integration tests.
-- **Offboarding (ADR-041).** The only cross-tenant step reads the ids of due issuers. Each completion
-  runs in that issuer's own scope and transaction, with its own audit event. Users and memberships,
-  including users shared with other issuers, are not touched.
+## Status
 
-## Test evidence
+| Part                                         | Implemented | Tested | Independently verified | Approved                               |
+| -------------------------------------------- | ----------- | ------ | ---------------------- | -------------------------------------- |
+| Row-level security on all tenant data tables | Yes         | Yes    | **No**                 | As part of ADR-042                     |
+| D-9, platform-wide access (ADR-042)          | Yes         | Yes    | **No**                 | With conditions                        |
+| D-9 condition, issuer-service                | Yes         | Yes    | **No**                 | Owner to confirm                       |
+| D-9 condition, identity- and audit-service   | **No**      | —      | —                      | **Owner decision**                     |
+| D-15, asynchronous invitations (ADR-043)     | Yes         | Yes    | **No**                 | **No**: first version rejected         |
+| Dead letters (ADR-039)                       | **No**      | **No** | **No**                 | Design only; isolation work unapproved |
 
-All runs used isolated PostgreSQL 18.6, RabbitMQ 4.4.1 and Valkey 9.1.3 containers, with synthetic
-data and random credentials. Results are from the branch content unless stated.
+"Tested" means the author's own tests. It is not independent verification.
 
-| Check                           | Result                                                                          |
-| ------------------------------- | ------------------------------------------------------------------------------- |
-| Format, lint, type check, build | Pass                                                                            |
-| Unit                            | 331 of 331                                                                      |
-| Integration                     | 180 of 180, none skipped, including the broker restart suite                    |
-| Smoke (all services)            | 14 of 14                                                                        |
-| System                          | 44 of 44, on a fresh database, with images built from the branch                |
-| Migration verification          | 5 of 5: clean, repeated, seeded twice, rolled back singly and fully, re-applied |
-| Dependency audit                | **Fails**: three `cross-spawn` advisories (below)                               |
-| Gateway session suites (VK-4)   | 40 of 40, **on the development tree**: they are not part of this branch         |
+## 1. Architectural decisions
 
-**System suite coverage.** The gateway, identity, issuer, audit and portal containers ran, with Keycloak,
-Jaeger and Mailpit. The containers of the placeholder services were not started, for lack of disk
-space; the smoke suite covers those services.
+- **ADR-042 (D-9): approved with conditions.** Platform-wide database access needs its own login, a reason
+  from a fixed list and a correlation id. It lasts for one transaction, and each committed use is recorded.
+- **ADR-043 (D-15): proposed, revised.** You rejected the minimum response time. It is removed and replaced
+  by the workflow in section 3.
+- **ADR-039 (dead letters): design approved earlier.** Nothing is implemented.
 
-**An unstable test.** In an earlier run `tests/system/tracing.test.ts` failed once and then passed on
-rerun. It does not wait for the issuer service's spans. It was left unchanged, and passed in the final
-run.
+All three are in [DECISIONS.md](../decisions/DECISIONS.md).
 
-**Dependency audit.** GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f
-(high) are inherited from `main`. Pull request #35 fixes them separately. The audit job on this
-branch stays red until that fix is merged.
+## 2. D-9: can a compromised issuer-service get the platform login?
 
-### Weakening tests
+**At `8a1a997`, yes.** issuer-service held both passwords in one process, so your condition was not met.
 
-Each control was deliberately weakened, one at a time, to check that a test notices. All 23 were
-detected, and the suites passed again afterwards.
+**At `8a541c0`, no route was found.** A new process, `issuer-platform-service`, now holds the platform login
+and does the platform-wide work. issuer-service has only its ordinary login and refuses to start if it is given
+the other one.
 
-- **Database (16 of 16).** Platform function granted to the ordinary login or to everyone; an
-  unreviewed reason; either log guard removed; platform scope accepted by the tenant function; no
-  fixed `search_path`; log readable or writable by a service; RLS off on an outbox or the user
-  directory; an unclassified table; a tenant table without RLS; ordinary login made a member of the
-  platform login; outbox policy widened; `BYPASSRLS` on a service login.
-- **Code (7 of 7).** Real account status or name in the invitation response; invitation audited only
-  for new accounts; no minimum response time; completion without `SKIP LOCKED` or without the
-  due check; audit event without its tenant.
+| Checked                      | Result                                                                                                                       |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Secrets in the container     | The running issuer-service holds its ordinary database login and its own client secret. It has no broker or cache credential |
+| Restrictions in the database | Its login cannot declare platform-wide access, switch role, read password hashes or read server files                        |
+| Service identity             | It has its own identity, which gets no token for `issuer-platform-service`; that service accepts calls only from the gateway |
+| Its one platform function    | It can add an access-denied event that names no issuer, and nothing else                                                     |
 
-## Adversarial self-review
+**Remaining risk**
 
-The author of the change carried out this review. **It is not an independent verification.**
+- **identity-service and audit-service still hold both logins** in the process that answers issuer requests.
+  Whoever controls one of them can reach every issuer's data in its schema.
+- **A fully compromised `issuer-platform-service`** can read and change every issuer. It is small: one read-only
+  route and one caller. Its uses are recorded, but nothing raises an alert.
+- **A compromised issuer-service can still act for any single issuer whose id it knows.** F-02 tracks this
+  separately.
 
-**Found and corrected**
+ADR-042 has the full list.
 
-- Replacing all of a member's roles reset their start date, so an active member showed as invited.
-  Memberships now keep `member_since`.
-- The offboarding worker reported a completion before its transaction had committed. It now reports
-  afterwards. The database and audit trail were always correct.
-- Two weakenings (an unreviewed reason, the truncate guard) were not detected at first. Tests were
-  added.
-- A role membership granted by hand survived provisioning. Provisioning now removes memberships that
-  involve a service or platform login.
+## 3. D-15: invitations
 
-**Remaining risks**
+- **What the issuer sees.** Every valid invitation gets the same immediate answer, `202 accepted`, with only what
+  the issuer sent. The request does not look the account up, so there is no difference to hide. The user list
+  shows `invited` until the person signs in.
+- **What happens afterwards.** A background worker in identity-service creates or finds the account and adds the
+  membership. It retries without giving up, and repeating a step is safe. Failures are visible only in
+  internal logs and on the stored row.
+- **Tested.** Identical answers and identical database statements for new, existing and disabled accounts;
+  provider outage; several workers at once; role changes and withdrawal during processing; and the full
+  sign-in journey.
+- **Remaining risk.** An issuer administrator who tries to disable one of their own signed-in members is refused
+  if that person also belongs elsewhere, which reveals the fact. Support must look in the logs when an
+  invitation keeps failing. ADR-043 has the rest.
 
-1. A compromised service process holds both logins. It can declare platform-wide scope for a
-   catalogued reason, or tenant scope for any issuer. The first leaves a record, the second does not.
-   ROADMAP tracks this separately from F-02.
-2. SQL injected into an identity-service tenant transaction could call `user_directory_lookup` to
-   test an email address, or add a membership and so read that account. The API does not expose either.
-3. A database administrator or `atlas_migrator` could remove the log's guards. Nothing alerts on the
-   log, and routine reasons are kept as hourly totals with only the latest correlation id.
-4. If the identity provider takes longer than `INVITATION_MIN_RESPONSE_MS` (1500 ms), invitation timing
-   differs again.
-5. An issuer administrator can infer that a member of their own issuer also belongs elsewhere,
-   because disabling that account is refused.
+## 4. ADR-039: dead letters
 
-## Deployment
+**Isolation is missing, so under your direction it must be fixed before F-02 closes.** A dead letter is an event
+that could not be processed. All issuers' dead letters sit in one RabbitMQ queue. Every service that holds the
+shared broker account can read, replay or empty it, and no approval or audit record is needed. No route by which
+an issuer could reach it was found.
 
-- Set the three new `DB_PASSWORD_*_PLATFORM` values and `PLATFORM_DATABASE_URL` for issuer, identity
-  and audit before deploying. Deploy and roll back the migrations together with the services; the
-  order is in [MIGRATION_STRATEGY.md](../MIGRATION_STRATEGY.md).
-- The tests used RabbitMQ 4.4.1. `compose.yaml` on this branch still names 4.4.0; that change belongs
-  to activity F02-S0.
-- The [blocker register](LIFECYCLE_BLOCKER_REGISTER.md) is included whole and refers to some VK-4 and
-  F02-S0 documents that are not on this branch.
+It was not implemented, because the ROADMAP requires a separate authorisation for each ADR-039 activity.
+[F02_DEAD_LETTER_CUSTODY.md](F02_DEAD_LETTER_CUSTODY.md) splits it into slice A (isolation, needed for F-02)
+and slice B (everything else, which can follow later).
 
-## Needed to close F-02
+## 5. Independent security review
 
-1. Independent verification of this change by someone who did not write it.
-2. Owner ratification of D-9 (ADR-042) and D-15 (ADR-043).
-3. Implementation and verification of the ADR-039 custody gates, or an owner decision to track them
-   separately from F-02.
+**Not done.** [F02_REVIEW_PACKAGE.md](F02_REVIEW_PACKAGE.md) lists what to review, the files and the questions
+that matter most. `8a1a997` is unchanged. The review must also cover `8a541c0`, which replaces both the D-9 and
+the D-15 parts of it.
+
+The author's own review found and fixed one defect in the new process: identity-service refused its
+requests to resolve a user. The unit test had hidden this; a system test now covers it.
+
+## 6. CI and dependency audit
+
+**GitHub CI has not run on F-02**, because the branch may not be pushed without your authorisation. The same
+steps were run locally on 16 December, on `8a541c0` merged with pull request #35 (throwaway merge `987e7e0`).
+All 24 steps passed.
+
+| Check                                      | Result                                                        |
+| ------------------------------------------ | ------------------------------------------------------------- |
+| Format, lint, types, build                 | Pass                                                          |
+| Unit; start-up of every service            | 344 of 344; 16 of 16                                          |
+| Integration                                | 204 of 204, none skipped, including a broker restart          |
+| Migrations                                 | Apply, roll back and re-apply pass                            |
+| Full stack: system tests; browser journeys | 46 of 46; 5 of 5                                              |
+| Portal tests                               | 25 passed, 5 skipped                                          |
+| Deliberately weakened controls             | 19 of 19 noticed by a test                                    |
+| Dependency audit, F-02 alone               | **Fails**: one critical and two high `cross-spawn` advisories |
+| Dependency audit, with pull request #35    | Pass                                                          |
+
+The advisories come from `main`, not from F-02. #35 passes all its GitHub checks. The same audit job is the
+only one failing on #32, #33 and #34. `origin/main` (`b8f1a2d`) is already contained in F-02, so #35 is the only
+difference from the intended base until other pull requests merge.
+
+The broker was RabbitMQ 4.4.0, as `compose.yaml` names it on this branch. Details and limits:
+[tests/evidence/f02](../../tests/evidence/f02/README.md).
+
+## 7. Branches and worktrees
+
+Recommended order: **#35, #32, #33, #34 (F-08), then F-02.** #35 merges cleanly with F-02. F-08 conflicts in six
+files, and three further problems would not show up as conflicts:
+
+- Migration order: F-08 has to be applied first.
+- One F-08 trigger would reveal again whether an invited account exists.
+- F-08's limit on which roles may be granted must also cover invitations.
+
+Uncommitted work in the main working tree (RabbitMQ image, VK-4 sessions, sign-in settings) was left untouched.
+Nothing was merged, reset, stashed or cleaned. Steps:
+[F02_INTEGRATION_PLAN.md](F02_INTEGRATION_PLAN.md).
+
+**Documents.** All 138 relative links in the repository's documents resolve, including the five reported as broken:
+they pointed to RabbitMQ and VK-4 documents that exist only in the main working tree. The ROADMAP, security model,
+decisions and this report give the same statuses.
+
+## 8. Outstanding risks
+
+| Risk                                                                             | Handling                                      |
+| -------------------------------------------------------------------------------- | --------------------------------------------- |
+| Dead letters readable and replayable by any service with the broker account      | **Blocks closure**; slice A                   |
+| identity- and audit-service hold both logins                                     | **Owner decision**                            |
+| One shared broker account: a compromised service can publish or read any event   | Slice A, step A1; ROADMAP entry condition 4   |
+| Platform-wide access is recorded, but nobody is alerted                          | Open; before production                       |
+| The database administrator or migration login can remove the record's protection | Open; before production                       |
+| A compromised service can declare any issuer it knows the id of                  | Tracked separately from F-02 (ADR-034)        |
+| A shared member can be recognised when disabling is refused                      | Owner decision (ADR-043)                      |
+| F-08 and F-02 interact                                                           | Handle and test in the F-02 merge (section 7) |
+
+## 9. Before any deployment
+
+- Add `issuer-platform-service` with its own client secret and `PLATFORM_DATABASE_URL`, and **remove
+  `PLATFORM_DATABASE_URL` from issuer-service**, which otherwise does not start.
+- Import the new Keycloak client and scope. An existing realm does not pick them up by itself.
+- Deploy and roll back the migrations together with the services
+  ([MIGRATION_STRATEGY.md](../MIGRATION_STRATEGY.md)).
+
+## 10. Needed to close F-02
+
+| #   | Step                                                                        | Who                  |
+| --- | --------------------------------------------------------------------------- | -------------------- |
+| 1   | Authorise dead-letter slice A, and the RabbitMQ 4.4.1 image on this branch  | Owner                |
+| 2   | Approve or reject the revised ADR-043                                       | Owner                |
+| 3   | Decide on identity- and audit-service: split, or accept the risk in writing | Owner                |
+| 4   | Merge #35; authorise pushing F-02 so that GitHub CI can run                 | Owner                |
+| 5   | Implement and test slice A, and the split if chosen                         | Developer            |
+| 6   | Review `8a1a997`, `8a541c0` and the later code                              | Independent reviewer |
+| 7   | Final CI on the integrated commit, then the closure decision                | Owner                |
+
+Stage 1B has not been started and stays blocked by F-02.

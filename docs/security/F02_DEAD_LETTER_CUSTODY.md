@@ -2,7 +2,7 @@
 
 Written for: the owner, who decides whether and how to authorise this work.
 
-**Date:** 15 December 2026. **Finding:** dead letters have **no tenant isolation**. Under the owner's
+**Date:** 16 December 2026. **Finding:** dead letters have **no tenant isolation**. Under the owner's
 direction, missing isolation must be remediated before F-02 closes, so **this blocks the closure of F-02**.
 Nothing in this document is implemented.
 

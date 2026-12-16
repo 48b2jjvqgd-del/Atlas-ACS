@@ -1,0 +1,7 @@
+===== F-02 alone (8a541c0)
+FAIL      GHSA-ghv9-86vm-4v8m (critical, cross-spawn): no exception
+FAIL      GHSA-m6qr-m48x-3xhh (high, cross-spawn): no exception
+FAIL      GHSA-w3gc-668g-rf8f (high, cross-spawn): no exception
+
+===== F-02 with pull request #35 (987e7e0)
+Dependency audit gate passed: no unexcepted high or critical advisories.
