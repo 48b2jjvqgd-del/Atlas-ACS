@@ -125,6 +125,20 @@ describe('authentication at the edge', () => {
     }
   });
 
+  it('requires a session to start or end view as issuer and take control', async () => {
+    const gateway = await startGateway();
+    for (const url of ['/v1/session/view-as', '/v1/session/control']) {
+      for (const method of ['PUT', 'DELETE'] as const) {
+        const response = await gateway.app.inject({
+          method,
+          url,
+          payload: { tenantId: '1a2b0000-0000-4000-8000-000000000002', role: 'customer-support' },
+        });
+        expect(response.statusCode, `${method} ${url}`).toBe(401);
+      }
+    }
+  });
+
   it('never routes service-only endpoints', async () => {
     const gateway = await startGateway();
     const response = await gateway.app.inject({

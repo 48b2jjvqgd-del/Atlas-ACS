@@ -103,6 +103,13 @@ browser ──cookie──▶ nginx ──▶ api-gateway (BFF) ──service to
 6. **Disabling** an account disables it at the IdP and ends its IdP sessions. Services refuse the
    account on its next request once the principal cache (≤ 10 s) expires; the gateway then destroys the
    portal session, and token refresh fails at the IdP.
+7. **View as issuer** (ADR-040, _Proposed_) — a platform user with platform-wide `issuer.read` can
+   narrow their own session to one issuer and one built-in issuer role. The gateway and every
+   service apply the narrowed principal (never more than the user already holds), refuse all writes,
+   and honour the `x-atlas-view-as` header only from api-gateway. Starting and ending are audited in
+   the issuer's trail under the real user. **Take control** (same ADR) opens the issuer workspace
+   on one issuer with the user's own permissions, unchanged, and allows changes; it grants nothing
+   new, and taking and leaving control are audited in the issuer's trail.
 
 ## Logging rules
 
@@ -340,8 +347,9 @@ and need their own owner-approved decision.
 
 **Current behaviour.** None of the controls below is enforced. Dead letters stay in the broker DLQs
 and are replayed directly (MESSAGING.md). Issuer offboarding is a single-person operation: one user
-holding `issuer.status.manage` sets the status to `offboarded`. The two-person offboarding decision
-is approved design only, until F02-S6 and gates AM-13 and AM-18 pass.
+holding `issuer.status.manage` requests it, the issuer becomes `offboarding` (pending, cancellable)
+and issuer-service sets `offboarded` when the grace period ends (ADR-041). The two-person offboarding
+decision is approved design only, until F02-S6 and gates AM-13 and AM-18 pass.
 
 **Approval rules (ADR-039).** Replay: two-person in production; single-person only in non-production
 deployments whose `ops.allowed_approval_mode` lists it. Discard: two-person in every environment.

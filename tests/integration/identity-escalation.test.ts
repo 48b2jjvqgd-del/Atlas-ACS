@@ -129,6 +129,7 @@ beforeAll(async () => {
           isSynthetic: true,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
+          pendingOffboarding: null,
         },
         meta: { correlationId: 'escalation-test-0001', apiVersion: 'v1' },
       }),

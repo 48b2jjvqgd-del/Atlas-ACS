@@ -86,6 +86,7 @@ export const tenant = (id: string, name: string, status = 'active') => ({
   isSynthetic: true,
   createdAt: '2026-11-08T10:00:00.000Z',
   updatedAt: '2026-11-08T10:00:00.000Z',
+  pendingOffboarding: null,
 });
 
 const json = (body: unknown, status = 200) => ({
@@ -131,6 +132,8 @@ export async function signIn(
           idleExpiresAt: new Date(Date.now() + 1800_000).toISOString(),
           mfa: options.mfa ?? kind === 'platform-admin',
           accountUrl: 'http://localhost:8180/realms/atlas/account',
+          viewAs: null,
+          control: null,
         },
         meta,
       }),

@@ -40,6 +40,14 @@ Keycloak uses about 5 GB.
   redirect and the portal callback are configured with `localhost` URLs on fixed ports, so opening
   the portal through an `app.github.dev` URL does not by itself show that sign-in will work. For the
   documented sign-in workflow, use the `localhost` forwarding above.
+- To sign in through the `app.github.dev` URLs instead, set these in `.env`, then run
+  `pnpm stack:up && pnpm identity:reset`:
+  `KEYCLOAK_PUBLIC_URL=https://<codespace-name>-8180.app.github.dev`,
+  `ATLAS_PORTAL_PUBLIC_URL=https://<codespace-name>-8080.app.github.dev` and
+  `CORS_ALLOWED_ORIGINS=http://localhost:5173,http://localhost:8080,https://localhost:8080`.
+  The last one is needed because GitHub's forwarding presents the browser's `Origin` as
+  `https://localhost:8080`. Without it, every change made in the portal is refused with "Request
+  could not be verified".
 - Jaeger (16686) is optional and not forwarded by default; add it with **Forward a Port** if needed.
 - Disk space is limited. Docker images, containers and build cache share the Codespace's disk with
   the workspace, and a full `pnpm stack:up` build can use several GB. Check free space with
@@ -199,7 +207,7 @@ See [DATA_MODEL.md](architecture/DATA_MODEL.md#managing-database-changes).
 | Smoke tests fail with "run pnpm build"                              | Build first: `pnpm build`                                                                                                    |
 | Portal shows "ATLAS is unavailable"                                 | Start the gateway (`pnpm dev:services` or `pnpm stack:up`)                                                                   |
 | Sign-in fails with "invalid credentials" after upgrading            | The realm was imported before Stage 1A: `pnpm identity:reset`                                                                |
-| One-time code rejected                                              | Codes are single-use and valid for 30 s: wait for the next one (`pnpm demo:credentials`)                                     |
+| One-time code rejected                                              | Codes are single-use and stay usable for at least ~50 s from `pnpm demo:credentials`: run it again for a fresh one           |
 | Account temporarily locked                                          | Keycloak brute-force protection after 5 failures; wait, or clear it in the admin console (Users → Unlock)                    |
 | A service logs `permission denied for schema`                       | It is using another service's credentials, or roles were not provisioned: `pnpm db:provision && pnpm db:migrate`             |
 | Portal `502` after recreating the gateway container                 | Fixed in nginx (DNS re-resolution); rebuild the portal image if it predates Stage 1A                                         |

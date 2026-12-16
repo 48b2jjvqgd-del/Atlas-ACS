@@ -129,6 +129,7 @@ export function accessDeniedEntry(event: AccessDeniedEvent): AuditEntry {
       caller: request.caller ?? null,
       method: request.method,
       targetTenantId: crossTenant ? (event.tenantId ?? null) : null,
+      viewAsRole: request.viewAs?.role ?? null,
     },
   };
 }

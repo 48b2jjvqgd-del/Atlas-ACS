@@ -5,12 +5,14 @@ const tone = {
   onboarding: 'accent',
   active: 'ok',
   suspended: 'warn',
+  offboarding: 'danger',
   offboarded: 'neutral',
 } as const;
 const label = {
   onboarding: 'Onboarding',
   active: 'Active',
   suspended: 'Suspended',
+  offboarding: 'Offboarding pending',
   offboarded: 'Offboarded',
 } as const;
 

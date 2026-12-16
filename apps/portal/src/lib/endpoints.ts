@@ -45,7 +45,7 @@ export const issuers = {
   }) => api.post('/v1/tenants', body, getTenantResponseSchema).then((r) => r.data),
   update: (id: string, body: { displayName?: string; internalReference?: string }) =>
     api.patch(`/v1/tenants/${id}`, body, getTenantResponseSchema).then((r) => r.data),
-  setStatus: (id: string, status: Exclude<TenantStatus, 'onboarding'>, reason: string) =>
+  setStatus: (id: string, status: Exclude<TenantStatus, 'offboarded'>, reason: string) =>
     api
       .post(`/v1/tenants/${id}/status`, { status, reason }, getTenantResponseSchema)
       .then((r) => r.data),

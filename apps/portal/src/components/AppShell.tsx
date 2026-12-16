@@ -10,6 +10,7 @@ import { Icon } from './Icon';
 import { Sidebar } from './Sidebar';
 import { SessionGate } from './SessionGate';
 import { TenantSwitcher } from './TenantSwitcher';
+import { ControlBanner, ViewAsBanner } from './ViewAs';
 
 export function AppShell() {
   return (
@@ -62,6 +63,8 @@ function AuthenticatedShell() {
       )}
 
       <div className="flex min-w-0 flex-col">
+        <ViewAsBanner />
+        <ControlBanner />
         <header className="sticky top-0 z-30 flex h-16 items-center gap-4 border-b border-line bg-canvas/85 px-4 backdrop-blur sm:px-8">
           <button
             type="button"

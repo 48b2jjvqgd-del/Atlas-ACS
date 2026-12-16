@@ -1,8 +1,13 @@
 import {
   activityRecordedV1,
   authorizer,
+  canViewAs,
   csrfHeader,
+  formatViewAsHeader,
   headers,
+  narrowPrincipal,
+  startViewAsRequestSchema,
+  takeControlRequestSchema,
   type ActivityRecorded,
   type PlatformServices,
   type Principal,
@@ -325,7 +330,8 @@ export const definition = defineService({
       return session;
     };
 
-    const principalOf = async (
+    /** The user's own principal, with the MFA rule applied; view-as is ignored. */
+    const realPrincipalOf = async (
       request: FastifyRequest,
       record: SessionRecord,
     ): Promise<Principal> => {
@@ -338,6 +344,70 @@ export const definition = defineService({
       }
       return applyMfaPolicy(principal, record.amr);
     };
+
+    /** Ends view-as or take control (ADR-040), saving the session and auditing the end. */
+    const endIssuerMode = async (
+      request: FastifyRequest,
+      session: { id: string; record: SessionRecord },
+      mode: 'viewAs' | 'control',
+      reason: 'exited' | 'no-longer-permitted' | 'switched',
+    ) => {
+      const current = session.record[mode];
+      if (!current) return;
+      const record: SessionRecord = { ...session.record };
+      delete record[mode];
+      await sessions.save(session.id, record);
+      session.record = record;
+      await recordAudit(request, {
+        actor: { type: 'user', id: record.userId, displayName: record.displayName },
+        tenantId: current.tenantId,
+        action: mode === 'viewAs' ? 'auth.view-as.ended' : 'auth.control.ended',
+        resource: { type: 'session', id: 'portal' },
+        outcome: 'success',
+        metadata: { ...('role' in current ? { role: current.role } : {}), reason },
+      });
+    };
+
+    /**
+     * The principal every request is authorised against: narrowed to the issuer role while view-as
+     * is on (ADR-040). If the user has since lost the right to view as, view-as ends here.
+     */
+    const principalOf = async (
+      request: FastifyRequest,
+      session: { id: string; record: SessionRecord },
+    ): Promise<Principal> => {
+      const real = await realPrincipalOf(request, session.record);
+      if (!canViewAs(real)) {
+        await endIssuerMode(request, session, 'viewAs', 'no-longer-permitted');
+        await endIssuerMode(request, session, 'control', 'no-longer-permitted');
+        return real;
+      }
+      const viewAs = session.record.viewAs;
+      return viewAs ? narrowPrincipal(real, viewAs) : real;
+    };
+
+    const sessionView = (record: SessionRecord, principal: Principal): Session => ({
+      principal,
+      csrfToken: record.csrfToken,
+      authenticatedAt: new Date(record.authenticatedAt).toISOString(),
+      expiresAt: new Date(record.absoluteExpiresAt).toISOString(),
+      idleExpiresAt: new Date(record.idleExpiresAt).toISOString(),
+      mfa: record.amr.includes('otp'),
+      accountUrl: oidc.accountUrl,
+      viewAs: record.viewAs
+        ? {
+            tenantId: record.viewAs.tenantId,
+            role: record.viewAs.role,
+            startedAt: new Date(record.viewAs.startedAt).toISOString(),
+          }
+        : null,
+      control: record.control
+        ? {
+            tenantId: record.control.tenantId,
+            startedAt: new Date(record.control.startedAt).toISOString(),
+          }
+        : null,
+    });
 
     /** CSRF: state-changing requests must carry the session's token and a permitted Origin. */
     const checkCsrf = async (request: FastifyRequest, record: SessionRecord) => {
@@ -548,19 +618,171 @@ export const definition = defineService({
       async (request, reply): Promise<SuccessEnvelope<Session>> => {
         reply.header('cache-control', 'no-store');
         const session = await requireSession(request, reply);
-        const principal = await principalOf(request, session.record);
-        return {
-          data: {
-            principal,
-            csrfToken: session.record.csrfToken,
-            authenticatedAt: new Date(session.record.authenticatedAt).toISOString(),
-            expiresAt: new Date(session.record.absoluteExpiresAt).toISOString(),
-            idleExpiresAt: new Date(session.record.idleExpiresAt).toISOString(),
-            mfa: session.record.amr.includes('otp'),
-            accountUrl: oidc.accountUrl,
-          },
-          meta: meta(request),
+        const principal = await principalOf(request, session);
+        return { data: sessionView(session.record, principal), meta: meta(request) };
+      },
+    );
+
+    // ---------------------------------------------------------------- view as issuer (ADR-040)
+    app.put(
+      '/v1/session/view-as',
+      { config: { rateLimit: { ...policies.write, keyGenerator: sessionKey } } },
+      async (request, reply): Promise<SuccessEnvelope<Session>> => {
+        reply.header('cache-control', 'no-store');
+        const session = await requireSession(request, reply);
+        await checkCsrf(request, session.record);
+        const body = startViewAsRequestSchema.safeParse(request.body);
+        if (!body.success) {
+          throw new AtlasError('VALIDATION_FAILED', {
+            detail: 'Choose an issuer and an issuer role',
+          });
+        }
+        const real = await realPrincipalOf(request, session.record);
+        if (!canViewAs(real)) {
+          metrics.accessDenied.inc({ reason: 'view-as-refused' });
+          await recordAudit(request, {
+            actor: {
+              type: 'user',
+              id: session.record.userId,
+              displayName: session.record.displayName,
+            },
+            action: 'access.denied',
+            resource: { type: 'api-route', id: 'PUT /v1/session/view-as' },
+            outcome: 'denied',
+            metadata: { reason: 'view-as-refused', method: request.method },
+          });
+          throw new AtlasError('FORBIDDEN', {
+            detail: 'Only platform users who can read every issuer can view as an issuer',
+          });
+        }
+        // The issuer must exist: asked of issuer-service as the user's own (real) access.
+        const found = await context.clients['issuer-service']!.get<{
+          data: { id: string; displayName: string };
+        }>(`/v1/tenants/${encodeURIComponent(body.data.tenantId)}`, {
+          correlationId: request.correlationId,
+          userToken: session.record.accessToken,
+          acceptStatus: (status) => status === 200 || status === 404,
+        });
+        if (found.status === 404) throw new AtlasError('NOT_FOUND', { detail: 'Issuer not found' });
+
+        await endIssuerMode(request, session, 'control', 'switched');
+        const previous = session.record.viewAs;
+        if (previous && previous.tenantId !== body.data.tenantId) {
+          await endIssuerMode(request, session, 'viewAs', 'switched');
+        }
+        const record: SessionRecord = {
+          ...session.record,
+          viewAs: { ...body.data, startedAt: Date.now() },
         };
+        await sessions.save(session.id, record);
+        await recordAudit(request, {
+          actor: { type: 'user', id: record.userId, displayName: record.displayName },
+          tenantId: body.data.tenantId,
+          action: 'auth.view-as.started',
+          resource: {
+            type: 'session',
+            id: 'portal',
+          },
+          outcome: 'success',
+          metadata: {
+            role: body.data.role,
+            issuerName: found.body.data.displayName.slice(0, 200),
+            previousRole: previous?.tenantId === body.data.tenantId ? previous.role : null,
+          },
+        });
+        return { data: sessionView(record, narrowPrincipal(real, body.data)), meta: meta(request) };
+      },
+    );
+
+    app.delete(
+      '/v1/session/view-as',
+      { config: { rateLimit: { ...policies.write, keyGenerator: sessionKey } } },
+      async (request, reply): Promise<SuccessEnvelope<Session>> => {
+        reply.header('cache-control', 'no-store');
+        const session = await requireSession(request, reply);
+        await checkCsrf(request, session.record);
+        await endIssuerMode(request, session, 'viewAs', 'exited');
+        const real = await realPrincipalOf(request, session.record);
+        return { data: sessionView(session.record, real), meta: meta(request) };
+      },
+    );
+
+    // ---------------------------------------------------------------- take control (ADR-040)
+    // Opens the issuer workspace on one issuer with the user's own, unchanged permissions. It grants
+    // nothing: platform permissions already apply to every issuer, and the services authorise each
+    // request as before. It records when the user starts and stops working inside an issuer.
+    app.put(
+      '/v1/session/control',
+      { config: { rateLimit: { ...policies.write, keyGenerator: sessionKey } } },
+      async (request, reply): Promise<SuccessEnvelope<Session>> => {
+        reply.header('cache-control', 'no-store');
+        const session = await requireSession(request, reply);
+        await checkCsrf(request, session.record);
+        const body = takeControlRequestSchema.safeParse(request.body);
+        if (!body.success)
+          throw new AtlasError('VALIDATION_FAILED', { detail: 'Choose an issuer' });
+        const real = await realPrincipalOf(request, session.record);
+        if (!canViewAs(real)) {
+          metrics.accessDenied.inc({ reason: 'control-refused' });
+          await recordAudit(request, {
+            actor: {
+              type: 'user',
+              id: session.record.userId,
+              displayName: session.record.displayName,
+            },
+            action: 'access.denied',
+            resource: { type: 'api-route', id: 'PUT /v1/session/control' },
+            outcome: 'denied',
+            metadata: { reason: 'control-refused', method: request.method },
+          });
+          throw new AtlasError('FORBIDDEN', {
+            detail: 'Only platform users who can read every issuer can take control of one',
+          });
+        }
+        const found = await context.clients['issuer-service']!.get<{
+          data: { id: string; displayName: string };
+        }>(`/v1/tenants/${encodeURIComponent(body.data.tenantId)}`, {
+          correlationId: request.correlationId,
+          userToken: session.record.accessToken,
+          acceptStatus: (status) => status === 200 || status === 404,
+        });
+        if (found.status === 404) throw new AtlasError('NOT_FOUND', { detail: 'Issuer not found' });
+
+        await endIssuerMode(request, session, 'viewAs', 'switched');
+        if (session.record.control?.tenantId !== body.data.tenantId) {
+          await endIssuerMode(request, session, 'control', 'switched');
+          const record: SessionRecord = {
+            ...session.record,
+            control: { tenantId: body.data.tenantId, startedAt: Date.now() },
+          };
+          await sessions.save(session.id, record);
+          session.record = record;
+          await recordAudit(request, {
+            actor: { type: 'user', id: record.userId, displayName: record.displayName },
+            tenantId: body.data.tenantId,
+            action: 'auth.control.started',
+            resource: { type: 'session', id: 'portal' },
+            outcome: 'success',
+            metadata: {
+              issuerName: found.body.data.displayName.slice(0, 200),
+              platformRoles: real.platformRoles.join(',').slice(0, 500),
+            },
+          });
+        }
+        return { data: sessionView(session.record, real), meta: meta(request) };
+      },
+    );
+
+    app.delete(
+      '/v1/session/control',
+      { config: { rateLimit: { ...policies.write, keyGenerator: sessionKey } } },
+      async (request, reply): Promise<SuccessEnvelope<Session>> => {
+        reply.header('cache-control', 'no-store');
+        const session = await requireSession(request, reply);
+        await checkCsrf(request, session.record);
+        await endIssuerMode(request, session, 'control', 'exited');
+        const real = await realPrincipalOf(request, session.record);
+        return { data: sessionView(session.record, real), meta: meta(request) };
       },
     );
 
@@ -577,7 +799,7 @@ export const definition = defineService({
       },
       async (request, reply): Promise<SuccessEnvelope<PlatformServices>> => {
         const session = await requireSession(request, reply);
-        const principal = await principalOf(request, session.record);
+        const principal = await principalOf(request, session);
         if (!authorizer(principal).can('platform.health.read')) {
           throw new AtlasError('FORBIDDEN', { detail: 'Requires platform.health.read' });
         }
@@ -603,12 +825,41 @@ export const definition = defineService({
       const session = await requireSession(request, reply);
       await checkCsrf(request, session.record);
 
+      // View as issuer is read-only (ADR-040). The services refuse writes too; this is the edge.
+      const { viewAs } = session.record;
+      if (viewAs && !['GET', 'HEAD'].includes(request.method)) {
+        metrics.accessDenied.inc({ reason: 'view-as-read-only' });
+        await recordAudit(request, {
+          actor: {
+            type: 'user',
+            id: session.record.userId,
+            displayName: session.record.displayName,
+          },
+          tenantId: viewAs.tenantId,
+          action: 'access.denied',
+          resource: {
+            type: 'api-route',
+            id: `${request.method} ${request.routeOptions.url ?? 'unmatched'}`.slice(0, 128),
+          },
+          outcome: 'denied',
+          metadata: {
+            reason: 'view-as-read-only',
+            method: request.method,
+            viewAsRole: viewAs.role,
+          },
+        });
+        throw new AtlasError('FORBIDDEN', {
+          detail: 'Read-only while viewing as an issuer. Exit view-as to make changes.',
+        });
+      }
+
       const outbound: Record<string, string> = {
         accept: 'application/json',
         [headers.correlationId]: request.correlationId,
         [headers.caller]: 'api-gateway',
         [headers.authorization]: `Bearer ${await tokens.token(target)}`,
         [headers.userToken]: session.record.accessToken,
+        ...(viewAs ? { [headers.viewAs]: formatViewAsHeader(viewAs) } : {}),
       };
       const hasBody =
         request.body !== undefined && !['GET', 'HEAD', 'DELETE'].includes(request.method);

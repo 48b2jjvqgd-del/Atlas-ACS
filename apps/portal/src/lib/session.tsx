@@ -5,6 +5,7 @@ import {
   type Authorizer,
   type Permission,
   type Session,
+  type ViewAs,
 } from '@atlas/contracts';
 import {
   createContext,
@@ -39,6 +40,12 @@ interface SessionContextValue {
   signIn(returnTo?: string): void;
   signOut(): Promise<void>;
   refresh(): Promise<void>;
+  /** View the portal as one issuer role (ADR-040): read-only, enforced by the gateway. */
+  startViewAs(viewAs: ViewAs): Promise<void>;
+  endViewAs(): Promise<void>;
+  /** Work inside one issuer with the user's own permissions; changes allowed and audited. */
+  takeControl(tenantId: string): Promise<void>;
+  leaveControl(): Promise<void>;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -123,6 +130,32 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         window.location.assign('/signed-out');
       },
       refresh,
+      async startViewAs(viewAs) {
+        const { body } = await apiRequest('PUT', '/v1/session/view-as', {
+          body: viewAs,
+          schema: sessionResponseSchema,
+        });
+        setState({ status: 'authenticated', session: body.data });
+      },
+      async endViewAs() {
+        const { body } = await apiRequest('DELETE', '/v1/session/view-as', {
+          schema: sessionResponseSchema,
+        });
+        setState({ status: 'authenticated', session: body.data });
+      },
+      async takeControl(tenantId) {
+        const { body } = await apiRequest('PUT', '/v1/session/control', {
+          body: { tenantId },
+          schema: sessionResponseSchema,
+        });
+        setState({ status: 'authenticated', session: body.data });
+      },
+      async leaveControl() {
+        const { body } = await apiRequest('DELETE', '/v1/session/control', {
+          schema: sessionResponseSchema,
+        });
+        setState({ status: 'authenticated', session: body.data });
+      },
     };
   }, [state, refresh]);
 

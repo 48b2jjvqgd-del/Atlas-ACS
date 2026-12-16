@@ -6,8 +6,9 @@ import { useSession } from './session';
 /**
  * The issuer the user is working in (issuer workspace).
  *
- * Only issuers the user is a member of can be selected — they come from the verified principal,
- * not from anything the browser supplies. Names are looked up from the issuer registry, which
+ * Only issuers the user is a member of can be selected (from the verified principal), or, for a
+ * platform user who has taken control of an issuer, that issuer (held in the gateway session). Never
+ * from anything the browser supplies. Names are looked up from the issuer registry, which
  * itself returns only issuers the user may read. The choice is remembered per tab.
  */
 interface TenantContextValue {
@@ -48,9 +49,13 @@ export function TenantProvider({ children }: { children: ReactNode }) {
     return () => controller.abort();
   }, [session]);
 
-  const activeTenantId = memberships.some((m) => m.tenantId === selected)
-    ? selected
-    : (memberships[0]?.tenantId ?? null);
+  // Take control (ADR-040): a platform user works in the issuer they chose, with their own access.
+  const controlled = session?.control?.tenantId ?? null;
+  const activeTenantId =
+    controlled ??
+    (memberships.some((m) => m.tenantId === selected)
+      ? selected
+      : (memberships[0]?.tenantId ?? null));
 
   const value = useMemo<TenantContextValue>(
     () => ({

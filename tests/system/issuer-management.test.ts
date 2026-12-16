@@ -141,6 +141,38 @@ describe('issuer management', () => {
     ).toBe(400);
   });
 
+  it('offboards only after a grace period, and a pending offboarding can be cancelled (ADR-041)', async () => {
+    const admin = await signedIn('platform.admin@atlas.test');
+    const created = await admin.api('POST', '/v1/tenants', {
+      slug: unique('offboard'),
+      displayName: 'Offboarding Test',
+      internalReference: `OB-${Date.now().toString(36).toUpperCase()}`,
+    });
+    const id = created.body.data.id as string;
+    const status = (body: Record<string, unknown>) =>
+      admin.api('POST', `/v1/tenants/${id}/status`, body);
+    await status({ status: 'active', reason: 'Go live' });
+
+    // Offboarding cannot be requested to take effect at once.
+    expect((await status({ status: 'offboarded', reason: 'Immediately' })).status).toBe(400);
+
+    const requested = await status({ status: 'offboarding', reason: 'Contract ended' });
+    expect(requested.status).toBe(200);
+    expect(requested.body.data.status).toBe('offboarding');
+    expect(requested.body.data.pendingOffboarding.restoresTo).toBe('active');
+    expect(Date.parse(requested.body.data.pendingOffboarding.effectiveAt)).toBeGreaterThan(
+      Date.now(),
+    );
+    await auditFor(admin, id, 'issuer.offboarding-requested');
+
+    // Cancelling restores exactly the previous status, nothing else.
+    expect((await status({ status: 'suspended', reason: 'Wrong target' })).status).toBe(409);
+    const cancelled = await status({ status: 'active', reason: 'Offboarded in error' });
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.data).toMatchObject({ status: 'active', pendingOffboarding: null });
+    await auditFor(admin, id, 'issuer.offboarding-cancelled');
+  });
+
   it('assigns an issuer administrator who can then manage only that issuer', async () => {
     const admin = await signedIn('platform.admin@atlas.test');
     const created = await admin.api('POST', '/v1/tenants', {
