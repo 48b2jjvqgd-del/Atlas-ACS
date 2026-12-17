@@ -7,18 +7,11 @@ import {
   type Principal,
   type TenantStatus,
 } from '@atlas/contracts';
-import { createIdentityService } from '@atlas/identity-service/service';
-import { createService } from '@atlas/service-kit';
-import {
-  createTestIssuer,
-  principal,
-  staticPrincipals,
-  TEST_ISSUER,
-} from '@atlas/service-kit/testing';
+import { createTestIssuer, principal } from '@atlas/service-kit/testing';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, withClient, type TestDatabase } from './database.js';
-import { infrastructure } from './env.js';
+import { startIdentity, type RunningIdentity } from './identity.js';
 
 /**
  * F-08 (ADR-036, revised): issuer-role privilege ceiling and last-issuer-administrator protection,
@@ -36,7 +29,7 @@ import { infrastructure } from './env.js';
  */
 let db: TestDatabase;
 let tokens: Awaited<ReturnType<typeof createTestIssuer>>;
-let service: Awaited<ReturnType<typeof createService>>;
+let service: RunningIdentity;
 
 const suffix = randomBytes(3).toString('hex');
 const tenant: Record<'onboarding' | 'active' | 'suspended' | 'offboarding' | 'offboarded', string> =
@@ -225,7 +218,7 @@ beforeAll(async () => {
   service = await startService();
 }, 120_000);
 
-/** identity-service against the test database, with its own logins and these connection options. */
+/** Both identity processes against the test database, with these connection options. */
 async function startService(options = '') {
   const withOptions = (value: string) => {
     const url = new URL(value);
@@ -267,29 +260,15 @@ async function startService(options = '') {
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   };
-  return createService(
-    createIdentityService({ identityProvider: idp }),
-    {
-      ATLAS_ENV: 'test',
-      LOG_LEVEL: 'silent',
-      PORT: '0',
-      DATABASE_URL: withOptions(db.roleUrl('identity-service')),
-      PLATFORM_DATABASE_URL: withOptions(db.platformRoleUrl('identity-service')),
-      INVITATION_INTERVAL_MS: '100',
-      RABBITMQ_URL: infrastructure.rabbitmqUrl,
-      OIDC_ISSUER_URL: TEST_ISSUER,
-      SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
-      IDP_EVENT_POLL_INTERVAL_MS: '0',
-    },
-    {
-      overrides: {
-        keySet: tokens.keySet,
-        principals: staticPrincipals(actors),
-        tokens: tokens.tokenProvider('identity-service'),
-        fetch: fakeIssuerFetch,
-      },
-    },
-  );
+  return startIdentity({
+    db,
+    tokens,
+    actors,
+    identityProvider: idp,
+    fetch: fakeIssuerFetch,
+    env: { INVITATION_INTERVAL_MS: '100' },
+    url: withOptions,
+  });
 }
 
 afterAll(async () => {
@@ -303,16 +282,7 @@ async function call(
   url: string,
   payload?: object,
 ) {
-  const response = await service.app.inject({
-    method,
-    url,
-    headers: {
-      authorization: `Bearer ${await tokens.serviceToken('api-gateway', 'identity-service')}`,
-      'x-atlas-user-token': await tokens.userToken(who, { amr: ['pwd', 'otp'] }),
-      ...(payload ? { 'content-type': 'application/json' } : {}),
-    },
-    ...(payload ? { payload } : {}),
-  });
+  const response = await service.request(who, method, url, payload);
   return {
     status: response.statusCode,
     body: (response.body ? response.json() : {}) as { detail?: string; data?: { id?: string } },
@@ -866,16 +836,12 @@ describe('database enforcement of the last administrator (F-08)', () => {
     const rr = await startService('-c default_transaction_isolation=repeatable\\ read');
     const since = new Date();
     try {
-      const response = await rr.app.inject({
-        method: 'PUT',
-        url: `/v1/tenants/${t}/users/${id}/roles`,
-        headers: {
-          authorization: `Bearer ${await tokens.serviceToken('api-gateway', 'identity-service')}`,
-          'x-atlas-user-token': await tokens.userToken(actor.superAdmin, { amr: ['pwd', 'otp'] }),
-          'content-type': 'application/json',
-        },
-        payload: { roles: ['fraud-analyst'] },
-      });
+      const response = await rr.request(
+        actor.superAdmin,
+        'PUT',
+        `/v1/tenants/${t}/users/${id}/roles`,
+        { roles: ['fraud-analyst'] },
+      );
       // The service's own check passes (another administrator exists); the database refuses the
       // isolation level at commit and the request fails as an internal error, not a 409.
       expect(response.statusCode).toBe(500);

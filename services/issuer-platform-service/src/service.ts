@@ -109,7 +109,7 @@ export const definition = defineService({
   },
   security: {
     verifyTokens: true,
-    calls: ['identity-service'],
+    calls: ['identity-platform-service'],
     onDenied: (context) => async (event) => {
       await audit.recordDetached(
         context.infrastructure.postgres!.pool,

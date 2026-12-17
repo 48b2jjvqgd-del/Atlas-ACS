@@ -15,6 +15,16 @@
       "@atlas/source": "./src/invitations.ts",
       "types": "./dist/invitations.d.ts",
       "default": "./dist/invitations.js"
+    },
+    "./repository": {
+      "@atlas/source": "./src/repository.ts",
+      "types": "./dist/repository.d.ts",
+      "default": "./dist/repository.js"
+    },
+    "./guards": {
+      "@atlas/source": "./src/guards.ts",
+      "types": "./dist/guards.d.ts",
+      "default": "./dist/guards.js"
     }
   },
   "scripts": {

@@ -12,11 +12,8 @@ const env = {
   PORT: '0',
   READINESS_CHECK_TIMEOUT_MS: '1500',
   DATABASE_URL: 'postgres://atlas:test@127.0.0.1:1/atlas',
-  PLATFORM_DATABASE_URL: 'postgres://atlas_platform:test@127.0.0.1:1/atlas',
-  RABBITMQ_URL: 'amqp://atlas:test@127.0.0.1:1',
   OIDC_ISSUER_URL: TEST_ISSUER,
   SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
-  IDP_ADMIN_ENABLED: 'false',
 };
 
 let issuer: Awaited<ReturnType<typeof createTestIssuer>>;
@@ -64,7 +61,6 @@ describe('identity-service', () => {
     expect(body.checks.map((check) => check.name).sort()).toEqual([
       'authorisation-catalogue',
       'postgres',
-      'rabbitmq',
     ]);
     expect(response.statusCode).toBe(503);
   });
@@ -86,6 +82,19 @@ describe('identity-service', () => {
       code: 'UNAUTHENTICATED',
       detail: 'User token required',
     });
+  });
+
+  it('refuses to start with the platform database login, which only its platform process holds', async () => {
+    await expect(
+      createService(definition, {
+        ...env,
+        PLATFORM_DATABASE_URL: 'postgres://atlas_platform:test@127.0.0.1:1/atlas',
+      }),
+    ).rejects.toThrow(/PLATFORM_DATABASE_URL/);
+  });
+
+  it('needs no broker and no cache', () => {
+    expect(definition.dependencies).toEqual(['postgres']);
   });
 
   it('requires identity-provider settings', async () => {

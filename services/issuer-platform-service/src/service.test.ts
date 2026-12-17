@@ -1,5 +1,4 @@
 import {
-  platformProcesses,
   platformProcessOwner,
   readinessResponseSchema,
   serviceCatalog,
@@ -84,7 +83,6 @@ const list = async (
 
 describe('issuer-platform-service', () => {
   it('works for issuer-service, owns no schema, and gets the platform login only', async () => {
-    expect(platformProcesses).toEqual({ 'issuer-platform-service': 'issuer-service' });
     expect(platformProcessOwner('issuer-platform-service')).toBe('issuer-service');
     expect(serviceCatalog['issuer-platform-service'].dataStores).toEqual({
       postgresSchema: null,

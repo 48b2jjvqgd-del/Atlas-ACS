@@ -90,6 +90,14 @@ export function serviceRoles(): ServiceRole[] {
 export const restrictedTables: Readonly<Record<string, Readonly<Record<string, string | null>>>> = {
   '*': { tenant_context: null, platform_access_reason: null, platform_access_log: null },
   identity: { permission: 'SELECT' },
+  // The request process reads the trail and cannot write it; its refusals go into the outbox,
+  // which it can only append to (ADR-042).
+  audit: { audit_record: 'SELECT', outbox: 'INSERT' },
+};
+
+/** What a platform login gets instead, where it differs: the process that writes and relays. */
+export const platformTablePrivileges: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  audit: { audit_record: 'SELECT, INSERT', outbox: 'SELECT, INSERT, UPDATE, DELETE' },
 };
 
 /**
@@ -260,7 +268,11 @@ export async function applyServiceGrants(
     if (profile === 'append-only') {
       await client.query(`REVOKE UPDATE, DELETE, TRUNCATE ON ALL TABLES IN SCHEMA ${s} FROM ${r}`);
     }
-    const restricted = { ...restrictedTables['*'], ...restrictedTables[schema] };
+    const restricted = {
+      ...restrictedTables['*'],
+      ...restrictedTables[schema],
+      ...(platform ? platformTablePrivileges[schema] : {}),
+    };
     for (const [table, privileges] of Object.entries(restricted)) {
       const present = await client.query('SELECT to_regclass($1) AS present', [
         `${schema}.${table}`,

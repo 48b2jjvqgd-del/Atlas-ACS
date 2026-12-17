@@ -122,14 +122,17 @@ describe.each(serviceNames)('%s process', (service) => {
 });
 
 describe('invalid configuration', () => {
-  it('refuses to start issuer-service with a platform database login (D-9)', async () => {
-    const { exited } = launch('issuer-service', { PORT: '0', ...unreachableInfrastructure });
-    const result = await exited;
-    expect(result.code).toBe(1);
-    const report = JSON.parse(result.stderr.trim()) as { issues: { key: string }[] };
-    expect(report.issues.map((issue) => issue.key)).toEqual(['PLATFORM_DATABASE_URL']);
-    expect(result.stderr + result.stdout).not.toContain('atlas_platform:smoke');
-  });
+  it.each(['issuer-service', 'identity-service', 'audit-service'] as const)(
+    'refuses to start %s with a platform database login (D-9)',
+    async (service) => {
+      const { exited } = launch(service, { PORT: '0', ...unreachableInfrastructure });
+      const result = await exited;
+      expect(result.code).toBe(1);
+      const report = JSON.parse(result.stderr.trim()) as { issues: { key: string }[] };
+      expect(report.issues.map((issue) => issue.key)).toEqual(['PLATFORM_DATABASE_URL']);
+      expect(result.stderr + result.stdout).not.toContain('atlas_platform:smoke');
+    },
+  );
 
   it('refuses to start, exits non-zero and names the key without echoing the value', async () => {
     const { exited } = launch('acs-core', {

@@ -1,3 +1,4 @@
+import { platformProcesses, type ServiceName } from '@atlas/contracts';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,13 +108,19 @@ describe('loadServiceConfig', () => {
       const platformFile = join(directory, 'platform-database-url');
       writeFileSync(platformFile, 'postgres://atlas_p:pw2@localhost:5432/atlas\n');
       const config = loadServiceConfig(
-        'identity-service',
+        'issuer-service',
         ['postgres'],
         {},
-        { DATABASE_URL_FILE: file, PLATFORM_DATABASE_URL_FILE: platformFile },
+        { DATABASE_URL_FILE: file },
       );
       expect(config.DATABASE_URL).toBe('postgres://atlas:pw@localhost:5432/atlas');
-      expect(config.PLATFORM_DATABASE_URL).toBe('postgres://atlas_p:pw2@localhost:5432/atlas');
+      const platform = loadServiceConfig(
+        'identity-platform-service',
+        ['postgres'],
+        {},
+        { PLATFORM_DATABASE_URL_FILE: platformFile },
+      );
+      expect(platform.PLATFORM_DATABASE_URL).toBe('postgres://atlas_p:pw2@localhost:5432/atlas');
     });
 
     it('reports an unreadable secret file as a configuration error', () => {
@@ -131,11 +138,38 @@ describe('loadServiceConfig', () => {
 
   describe('platform database login (D-9)', () => {
     const url = 'postgres://atlas:pw@localhost:5432/atlas';
-    it('is required for a service the catalogue entitles to platform-wide scope', () => {
-      const error = configError(() =>
-        loadServiceConfig('identity-service', ['postgres'], {}, { DATABASE_URL: url }),
-      );
-      expect(error.issues.map((issue) => issue.key)).toContain('PLATFORM_DATABASE_URL');
+    it('is required by every privileged process, which takes no other database login', () => {
+      for (const process of Object.keys(platformProcesses) as ServiceName[]) {
+        const error = configError(() =>
+          loadServiceConfig(process, ['postgres'], {}, { DATABASE_URL: url }),
+        );
+        expect(
+          error.issues.map((issue) => issue.key),
+          process,
+        ).toContain('PLATFORM_DATABASE_URL');
+      }
+    });
+
+    it('is held by a separate process for every service that answers issuer requests', () => {
+      expect(platformProcesses).toEqual({
+        'issuer-platform-service': 'issuer-service',
+        'identity-platform-service': 'identity-service',
+        'audit-platform-service': 'audit-service',
+      });
+      for (const owner of Object.values(platformProcesses)) {
+        const error = configError(() =>
+          loadServiceConfig(
+            owner,
+            ['postgres'],
+            {},
+            { DATABASE_URL: url, PLATFORM_DATABASE_URL: url },
+          ),
+        );
+        expect(
+          error.issues.map((issue) => issue.key),
+          owner,
+        ).toEqual(['PLATFORM_DATABASE_URL']);
+      }
     });
 
     it('is refused by a service whose platform process holds it, and not echoed', () => {

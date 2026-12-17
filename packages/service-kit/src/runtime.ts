@@ -192,13 +192,13 @@ export async function createService<TShape extends z.ZodRawShape>(
       throw new Error(`${definition.name} verifies tokens but has no OIDC issuer`);
     let principals = overrides.principals ?? security.principals?.(context);
     if (!principals) {
-      const identity = clients['identity-service'];
-      if (!identity) {
+      const principalService = clients['identity-platform-service'];
+      if (!principalService) {
         throw new Error(
-          `${definition.name} must declare identity-service in security.calls to resolve principals`,
+          `${definition.name} must declare identity-platform-service in security.calls to resolve principals`,
         );
       }
-      principals = createRemotePrincipalResolver({ identityService: identity });
+      principals = createRemotePrincipalResolver({ principalService });
     }
     const recordDenied = security.onDenied?.(context);
     installAccessControl(app, {

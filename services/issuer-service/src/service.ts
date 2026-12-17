@@ -77,7 +77,7 @@ export const definition = defineService({
   },
   security: {
     verifyTokens: true,
-    calls: ['identity-service'],
+    calls: ['identity-platform-service'],
     onDenied: (context) => async (event) => {
       await audit.recordDetached(
         context.infrastructure.postgres!.pool,
@@ -383,7 +383,9 @@ export const definition = defineService({
       '/v1/internal/tenants/:tenantId',
       {
         schema: { params: tenantParamsSchema },
-        config: { access: { kind: 'service', callers: ['identity-service'] } },
+        config: {
+          access: { kind: 'service', callers: ['identity-service', 'identity-platform-service'] },
+        },
       },
       async (request): Promise<SuccessEnvelope<TenantSummary>> => {
         const { tenantId } = request.params as z.infer<typeof tenantParamsSchema>;

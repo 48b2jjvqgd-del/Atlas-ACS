@@ -49,7 +49,11 @@ const outboxRows = {
 };
 const schemas = ['issuer', 'identity'] as const;
 type Schema = (typeof schemas)[number];
-const roleOf: Record<Schema, string> = { issuer: 'issuer-service', identity: 'identity-service' };
+const roleOf: Record<Schema | 'audit', string> = {
+  issuer: 'issuer-service',
+  identity: 'identity-service',
+  audit: 'audit-service',
+};
 
 const envelope = (tenant: string | null, id: string = randomUUID()) => ({
   specversion: '1.0',
@@ -61,10 +65,10 @@ const envelope = (tenant: string | null, id: string = randomUUID()) => ({
   data: {},
 });
 
-const as = <T>(schema: Schema, work: (client: pg.Client) => Promise<T>) =>
+const as = <T>(schema: Schema | 'audit', work: (client: pg.Client) => Promise<T>) =>
   withClient(db.roleUrl(roleOf[schema]), work);
 /** The service's platform login (D-9): the only service login that can declare platform scope. */
-const asPlatform = <T>(schema: Schema, work: (client: pg.Client) => Promise<T>) =>
+const asPlatform = <T>(schema: Schema | 'audit', work: (client: pg.Client) => Promise<T>) =>
   withClient(db.platformRoleUrl(roleOf[schema]), work);
 const asIdentity = <T>(work: (client: pg.Client) => Promise<T>) => as('identity', work);
 const asIdentityPlatform = <T>(work: (client: pg.Client) => Promise<T>) =>
@@ -396,6 +400,63 @@ describe('outbox writes through inScope() on one pooled connection (T-ISO-03)', 
     } finally {
       await connector.close();
     }
+  });
+});
+
+describe('audit store privileges after the split (ADR-042)', () => {
+  const append = (client: pg.Client, tenant: string | null) =>
+    client.query(`INSERT INTO audit.outbox (id, event_type, envelope) VALUES ($1, 't', $2)`, [
+      randomUUID(),
+      JSON.stringify(envelope(tenant)),
+    ]);
+
+  it('lets the request login append its own tenants’ refusals, and do nothing else to the outbox', async () => {
+    await as('audit', async (client) => {
+      expect(
+        (await scoped(client, 'audit', 'tenant', [TENANT_A], () => append(client, TENANT_A)))
+          .rowCount,
+      ).toBe(1);
+      for (const tenant of [TENANT_B, null])
+        await expect(
+          scoped(client, 'audit', 'tenant', [TENANT_A], () => append(client, tenant)),
+        ).rejects.toThrow(/row-level security/);
+      for (const statement of [
+        'SELECT id FROM audit.outbox',
+        "UPDATE audit.outbox SET envelope = '{}'",
+        'DELETE FROM audit.outbox',
+        'TRUNCATE audit.outbox',
+      ])
+        await expect(
+          scoped(client, 'audit', 'tenant', [TENANT_A], () => client.query(statement)),
+          statement,
+        ).rejects.toThrow(/permission denied/);
+    });
+  });
+
+  it('gives the request login no write to the trail, and neither login a change to it', async () => {
+    const granted = await withClient(db.adminUrl, (client) =>
+      client.query<{ grantee: string; name: string; privileges: string }>(
+        `SELECT grantee, table_name AS name,
+                string_agg(privilege_type, ' ' ORDER BY privilege_type) AS privileges
+           FROM information_schema.role_table_grants
+          WHERE table_schema = 'audit' AND grantee LIKE 'atlas\\_audit\\_service%'
+          GROUP BY 1, 2 ORDER BY 1, 2`,
+      ),
+    );
+    expect(granted.rows).toEqual([
+      { grantee: 'atlas_audit_service', name: 'audit_record', privileges: 'SELECT' },
+      { grantee: 'atlas_audit_service', name: 'outbox', privileges: 'INSERT' },
+      {
+        grantee: 'atlas_audit_service_platform',
+        name: 'audit_record',
+        privileges: 'INSERT SELECT',
+      },
+      {
+        grantee: 'atlas_audit_service_platform',
+        name: 'outbox',
+        privileges: 'DELETE INSERT SELECT UPDATE',
+      },
+    ]);
   });
 });
 
@@ -866,6 +927,7 @@ const dataTables: Record<string, Isolation> = {
   'identity.role': 'reference',
   'identity.permission': 'reference',
   'audit.audit_record': 'tenant',
+  'audit.outbox': 'outbox',
 };
 const foundationTables: Record<string, Isolation> = {
   tenant_context: 'context',
@@ -995,7 +1057,7 @@ describe('isolation catalogue', () => {
     // user_directory_lookup returns one id for one exact email and needs a declared context;
     // the two issuer_administrator_* trigger functions count an issuer's administrators at commit and
     // cannot be called directly (F-08);
-    // append_platform_denial appends one tenantless access-denied event of issuer-service.
+    // append_platform_denial appends one tenantless access-denied event of its own service.
     const reviewed = [
       'begin_platform_context',
       'begin_tenant_context',
@@ -1024,6 +1086,8 @@ describe('isolation catalogue', () => {
         'identity.issuer_administrator_deactivated',
         'identity.user_directory_lookup',
         'issuer.append_platform_denial',
+        'identity.append_platform_denial',
+        'audit.append_platform_denial',
       ].sort(),
     );
     for (const fn of definers.rows) {
@@ -1316,6 +1380,8 @@ describe('platform-wide scope is a separate, catalogued, audited capability (D-9
       audit: [
         ['audit.append', true],
         ['audit.platform-read', false],
+        ['denial.platform-chain', true],
+        ['outbox.relay', true],
       ],
     };
     await withClient(db.adminUrl, async (client) => {
@@ -1331,137 +1397,153 @@ describe('platform-wide scope is a separate, catalogued, audited capability (D-9
     });
   });
 
-  describe('a compromised issuer-service request process (ADR-042)', () => {
-    // The process holds one database login, atlas_issuer_service. These tests act as an attacker
-    // with that login and full control of the SQL it sends.
-    const platformPassword = () => new URL(db.platformRoleUrl('issuer-service')).password;
-    const denial = (
-      overrides: Record<string, unknown> = {},
-      data: Record<string, unknown> = {},
-    ) => {
-      const id = randomUUID();
-      return {
-        id,
-        specversion: '1.0',
-        type: 'atlas.platform.activity-recorded.v1',
-        source: 'urn:atlas:service:issuer-service',
-        time: new Date().toISOString(),
-        correlationid: `denial-${id}`,
-        data: { action: 'access.denied', outcome: 'denied', ...data },
-        ...overrides,
+  describe.each([
+    { schema: 'issuer', table: 'issuer.tenant', column: 'slug' },
+    { schema: 'identity', table: 'identity.user_account', column: 'email' },
+    { schema: 'audit', table: 'audit.audit_record', column: 'action' },
+  ] as const)(
+    'a compromised $schema-service request process (ADR-042)',
+    ({ schema, table, column }) => {
+      const service = `${schema}-service`;
+      const login = `atlas_${schema}_service`;
+      // The process holds one database login, atlas_<schema>_service. These tests act as an attacker
+      // with that login and full control of the SQL it sends.
+      const platformPassword = () => new URL(db.platformRoleUrl(service)).password;
+      const denial = (
+        overrides: Record<string, unknown> = {},
+        data: Record<string, unknown> = {},
+      ) => {
+        const id = randomUUID();
+        return {
+          id,
+          specversion: '1.0',
+          type: 'atlas.platform.activity-recorded.v1',
+          source: `urn:atlas:service:${service}`,
+          time: new Date().toISOString(),
+          correlationid: `denial-${id}`,
+          data: { action: 'access.denied', outcome: 'denied', ...data },
+          ...overrides,
+        };
       };
-    };
-    const append = (client: pg.Client, event: { id: string }) =>
-      client.query('SELECT issuer.append_platform_denial($1, $2::jsonb, NULL)', [
-        event.id,
-        JSON.stringify(event),
-      ]);
+      const append = (client: pg.Client, event: { id: string }) =>
+        client.query(`SELECT ${schema}.append_platform_denial($1, $2::jsonb, NULL)`, [
+          event.id,
+          JSON.stringify(event),
+        ]);
 
-    it('cannot read or derive the platform login’s password from the database', async () => {
-      await as('issuer', async (client) => {
-        await expect(client.query('SELECT rolpassword FROM pg_authid')).rejects.toThrow(
-          /permission denied/,
-        );
-        await expect(client.query('SELECT passwd FROM pg_shadow')).rejects.toThrow(
-          /permission denied/,
-        );
-        // Nothing readable holds it: settings, other sessions' queries, role configuration.
-        for (const statement of [
-          'SELECT setting::text AS v FROM pg_settings',
-          'SELECT query AS v FROM pg_stat_activity',
-          'SELECT rolconfig::text AS v FROM pg_roles',
-          'SELECT passwd AS v FROM pg_user',
-        ]) {
-          const rows = await client.query<{ v: string | null }>(statement);
-          expect(
-            rows.rows.some((row) => row.v?.includes(platformPassword())),
-            statement,
-          ).toBe(false);
-        }
-      });
-    });
-
-    it('cannot change the platform login, or make the server act or read files for it', async () => {
-      await as('issuer', async (client) => {
-        for (const statement of [
-          "ALTER ROLE atlas_issuer_service_platform PASSWORD 'known-to-attacker'",
-          'GRANT atlas_issuer_service_platform TO atlas_issuer_service',
-          "CREATE ROLE helper LOGIN PASSWORD 'x'",
-          'CREATE EXTENSION dblink',
-          'CREATE EXTENSION postgres_fdw',
-          'ALTER FUNCTION issuer.begin_platform_context(text, text, text, uuid) OWNER TO atlas_issuer_service',
-          'GRANT EXECUTE ON FUNCTION issuer.begin_platform_context(text, text, text, uuid) TO atlas_issuer_service',
-          "SELECT pg_read_file('/proc/self/environ')",
-          "COPY (SELECT 1) TO PROGRAM 'id'",
-          "COPY issuer.tenant (slug) FROM '/etc/passwd'",
-        ]) {
-          await expect(client.query(statement), statement).rejects.toThrow(
-            /permission denied|must be owner/,
-          );
-        }
-      });
-      // The platform login still works with its own password, and the ordinary login's fails for it.
-      await asPlatform('issuer', (client) => client.query('SELECT 1'));
-      const guess = new URL(db.platformRoleUrl('issuer-service'));
-      guess.password = new URL(db.roleUrl('issuer-service')).password;
-      await expect(
-        withClient(guess.toString(), (client) => client.query('SELECT 1')),
-      ).rejects.toThrow(/password authentication failed/);
-    });
-
-    it('can append an access-denied event without an issuer, which is logged, and reads nothing back', async () => {
-      const event = denial();
-      await as('issuer', async (client) => {
-        const result = await append(client, event);
-        expect(result.rows).toEqual([{ append_platform_denial: '' }]);
-        expect((await client.query('SELECT 1 FROM issuer.outbox')).rowCount).toBe(0);
-        const all = await client.query<{ all: boolean }>(
-          'SELECT issuer.tenant_context_all() AS all',
-        );
-        expect(all.rows[0]!.all).toBe(false);
-      });
-      const stored = await withClient(db.migratorUrl, (client) =>
-        client.query('SELECT tenant_id FROM issuer.outbox WHERE id = $1', [event.id]),
-      );
-      expect(stored.rows).toEqual([{ tenant_id: null }]);
-      expect((await logRows('issuer', event.correlationid)).rows[0]).toMatchObject({
-        database_role: 'atlas_issuer_service',
-        reason: 'denial.platform-chain',
-      });
-    });
-
-    it('cannot use that function for any other event, issuer or service', async () => {
-      const refused: [string, { id: string }][] = [
-        ['a success', denial({}, { action: 'issuer.created', outcome: 'success' })],
-        ['a denial reported as success', denial({}, { outcome: 'success' })],
-        ['an event of an issuer', denial({ tenantid: TENANT_B })],
-        ['an issuer inside the data', denial({}, { tenantId: TENANT_B })],
-        ['another event type', denial({ type: 'atlas.issuer.created.v1' })],
-        ['another service as source', denial({ source: 'urn:atlas:service:identity-service' })],
-        ['no correlation id', denial({ correlationid: undefined })],
-        ['a huge event', denial({}, { note: 'x'.repeat(20_000) })],
-      ];
-      await as('issuer', async (client) => {
-        for (const [what, event] of refused)
-          await expect(append(client, event), what).rejects.toThrow(/only an access-denied event/);
-        // The envelope must carry the id it is stored under.
-        await expect(append(client, { ...denial(), id: randomUUID() })).resolves.toBeDefined();
-        await expect(
-          client.query('SELECT issuer.append_platform_denial($1, $2::jsonb, NULL)', [
-            randomUUID(),
-            JSON.stringify(denial()),
-          ]),
-        ).rejects.toThrow(/only an access-denied event/);
-      });
-      // No other service's login can reach it.
-      for (const { role, schema, url } of allLogins().filter((l) => l.schema !== 'issuer'))
-        await withClient(url, async (client) => {
-          await expect(append(client, denial()), `${role} (${schema})`).rejects.toThrow(
+      it('cannot read or derive the platform login’s password from the database', async () => {
+        await as(schema, async (client) => {
+          await expect(client.query('SELECT rolpassword FROM pg_authid')).rejects.toThrow(
             /permission denied/,
           );
+          await expect(client.query('SELECT passwd FROM pg_shadow')).rejects.toThrow(
+            /permission denied/,
+          );
+          // Nothing readable holds it: settings, other sessions' queries, role configuration.
+          for (const statement of [
+            'SELECT setting::text AS v FROM pg_settings',
+            'SELECT query AS v FROM pg_stat_activity',
+            'SELECT rolconfig::text AS v FROM pg_roles',
+            'SELECT passwd AS v FROM pg_user',
+          ]) {
+            const rows = await client.query<{ v: string | null }>(statement);
+            expect(
+              rows.rows.some((row) => row.v?.includes(platformPassword())),
+              statement,
+            ).toBe(false);
+          }
         });
-    });
-  });
+      });
+
+      it('cannot change the platform login, or make the server act or read files for it', async () => {
+        await as(schema, async (client) => {
+          for (const statement of [
+            `ALTER ROLE ${login}_platform PASSWORD 'known-to-attacker'`,
+            `GRANT ${login}_platform TO ${login}`,
+            "CREATE ROLE helper LOGIN PASSWORD 'x'",
+            'CREATE EXTENSION dblink',
+            'CREATE EXTENSION postgres_fdw',
+            `ALTER FUNCTION ${schema}.begin_platform_context(text, text, text, uuid) OWNER TO ${login}`,
+            `GRANT EXECUTE ON FUNCTION ${schema}.begin_platform_context(text, text, text, uuid) TO ${login}`,
+            "SELECT pg_read_file('/proc/self/environ')",
+            "COPY (SELECT 1) TO PROGRAM 'id'",
+            `COPY ${table} (${column}) FROM '/etc/passwd'`,
+          ]) {
+            await expect(client.query(statement), statement).rejects.toThrow(
+              /permission denied|must be owner/,
+            );
+          }
+        });
+        // The platform login still works with its own password, and the ordinary login's fails for it.
+        await asPlatform(schema, (client) => client.query('SELECT 1'));
+        const guess = new URL(db.platformRoleUrl(service));
+        guess.password = new URL(db.roleUrl(service)).password;
+        await expect(
+          withClient(guess.toString(), (client) => client.query('SELECT 1')),
+        ).rejects.toThrow(/password authentication failed/);
+      });
+
+      it('can append an access-denied event without an issuer, which is logged, and reads nothing back', async () => {
+        const event = denial();
+        await as(schema, async (client) => {
+          const result = await append(client, event);
+          expect(result.rows).toEqual([{ append_platform_denial: '' }]);
+          // The audit login may not even ask; the others see no row.
+          if (schema === 'audit')
+            await expect(client.query('SELECT 1 FROM audit.outbox')).rejects.toThrow(
+              /permission denied/,
+            );
+          else expect((await client.query(`SELECT 1 FROM ${schema}.outbox`)).rowCount).toBe(0);
+          const all = await client.query<{ all: boolean }>(
+            `SELECT ${schema}.tenant_context_all() AS all`,
+          );
+          expect(all.rows[0]!.all).toBe(false);
+        });
+        const stored = await withClient(db.migratorUrl, (client) =>
+          client.query(`SELECT tenant_id FROM ${schema}.outbox WHERE id = $1`, [event.id]),
+        );
+        expect(stored.rows).toEqual([{ tenant_id: null }]);
+        expect((await logRows(schema, event.correlationid)).rows[0]).toMatchObject({
+          database_role: login,
+          reason: 'denial.platform-chain',
+        });
+      });
+
+      it('cannot use that function for any other event, issuer or service', async () => {
+        const refused: [string, { id: string }][] = [
+          ['a success', denial({}, { action: 'issuer.created', outcome: 'success' })],
+          ['a denial reported as success', denial({}, { outcome: 'success' })],
+          ['an event of an issuer', denial({ tenantid: TENANT_B })],
+          ['an issuer inside the data', denial({}, { tenantId: TENANT_B })],
+          ['another event type', denial({ type: 'atlas.issuer.created.v1' })],
+          ['another service as source', denial({ source: 'urn:atlas:service:reporting-service' })],
+          ['no correlation id', denial({ correlationid: undefined })],
+          ['a huge event', denial({}, { note: 'x'.repeat(20_000) })],
+        ];
+        await as(schema, async (client) => {
+          for (const [what, event] of refused)
+            await expect(append(client, event), what).rejects.toThrow(
+              /only an access-denied event/,
+            );
+          // The envelope must carry the id it is stored under.
+          await expect(append(client, { ...denial(), id: randomUUID() })).resolves.toBeDefined();
+          await expect(
+            client.query(`SELECT ${schema}.append_platform_denial($1, $2::jsonb, NULL)`, [
+              randomUUID(),
+              JSON.stringify(denial()),
+            ]),
+          ).rejects.toThrow(/only an access-denied event/);
+        });
+        // No other service's login can reach it.
+        for (const { role, schema: other, url } of allLogins().filter((l) => l.schema !== schema))
+          await withClient(url, async (client) => {
+            await expect(append(client, denial()), `${role} (${other})`).rejects.toThrow(
+              /permission denied/,
+            );
+          });
+      });
+    },
+  );
 
   it('never leaks a platform context to the next transaction on a pooled connection', async () => {
     const connector = createPostgresConnector({

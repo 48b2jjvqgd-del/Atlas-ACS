@@ -52,8 +52,8 @@ export interface ServiceSecurityDefinition<TShape extends z.ZodRawShape> {
   /** Services this service calls; each gets an authenticated client in context.clients. */
   calls?: readonly ServiceName[];
   /**
-   * How principals are resolved. Default: ask identity-service (which must then be in `calls`).
-   * identity-service itself resolves from its own database.
+   * How principals are resolved. Default: ask identity-platform-service (which must then be in
+   * `calls`). That process itself resolves from its own database.
    */
   principals?: (context: ServiceContext<ServiceConfig<TShape>>) => PrincipalResolver;
   /** Records access-denied events (normally to the audit trail). */

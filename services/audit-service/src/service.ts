@@ -1,148 +1,53 @@
-import { randomUUID } from 'node:crypto';
-import {
-  activityRecordedV1,
-  auditChainParamsSchema,
-  auditQuerySchema,
-  tenantParamsSchema,
-  type ActivityRecorded,
-  type EventEnvelope,
-} from '@atlas/contracts';
+import { auditChainParamsSchema, auditQuerySchema, tenantParamsSchema } from '@atlas/contracts';
 import { uuidSchema, z } from '@atlas/schemas';
 import {
   accessDeniedEntry,
+  createAuditWriter,
   defineService,
-  inAuthorisedScope,
-  inPlatformScope,
   inScope,
   readPackageVersion,
   scopeFor,
-  subscribe,
   tenantScope,
-  type Queryable,
-  type Subscription,
 } from '@atlas/service-kit';
 import { AtlasError } from '@atlas/shared';
 import type { FastifyRequest } from 'fastify';
-import { appendRecord, chainOf, findRecord, queryRecords, verifyChain } from './store.js';
+import { chainOf, findRecord, queryRecords, verifyChain } from './store.js';
 
 /**
- * Audit Service — Stage 1A.
+ * Audit Service: the tenant-facing, read-only half of the audit trail (D-9, ADR-042).
  *
- * Consumes `atlas.platform.activity-recorded.v1` from every producer and stores it append-only
- * with a per-chain hash (see store.ts). Serves the audit trail to authorised users: platform-wide
- * to holders of platform audit.read, per issuer to holders of that issuer's audit.read.
- * There is no update or delete operation anywhere in this service.
+ * Serves each issuer's own trail to holders of that issuer's audit.read. It holds the ordinary
+ * database login only, which can read records of the declared issuers and cannot write the trail at
+ * all, and it holds no broker credential. Consuming events, writing the hash chains, the platform
+ * chain and platform-wide queries are in audit-platform-service. It refuses to start if it is given
+ * the platform login.
+ *
+ * Refused requests of this API are events like any other: they go into audit.outbox and reach the
+ * trail through the broker and the same consumer as every producer's.
  */
 const meta = (request: FastifyRequest) => ({
   correlationId: request.correlationId,
   apiVersion: 'v1',
 });
+const audit = createAuditWriter({ service: 'audit-service', schema: 'audit' });
 
 export const definition = defineService({
   name: 'audit-service',
   version: readPackageVersion(import.meta.url),
-  dependencies: ['postgres', 'rabbitmq'],
+  dependencies: ['postgres'],
   security: {
     verifyTokens: true,
-    calls: ['identity-service'],
-    // audit-service is the audit store: denials of its own API are written straight into it.
+    calls: ['identity-platform-service'],
     onDenied: (context) => async (event) => {
-      const entry = accessDeniedEntry(event);
-      const envelope: EventEnvelope<ActivityRecorded> = {
-        specversion: '1.0',
-        id: randomUUID(),
-        source: 'urn:atlas:service:audit-service',
-        type: activityRecordedV1.type,
-        time: new Date().toISOString(),
-        datacontenttype: 'application/json',
-        dataschema: activityRecordedV1.schemaUri,
-        correlationid: event.request.correlationId,
-        data: activityRecordedV1.dataSchema.parse({
-          ...entry,
-          occurredAt: new Date().toISOString(),
-        }),
-      };
-      // Appending to any chain needs platform-wide scope (audit_record_append), path P3.
-      await inPlatformScope(
+      await audit.recordDetached(
         context.infrastructure.postgres!.pool,
-        {
-          reason: 'audit.append',
-          correlationId: event.request.correlationId,
-          actor: 'audit-service',
-        },
-        (client) => appendRecord(client, envelope),
+        event.request.correlationId,
+        accessDeniedEntry(event),
       );
     },
   },
   async register(app, context) {
     const pool = context.infrastructure.postgres!.pool;
-    const { logger } = context;
-
-    // ---------------------------------------------------------------- consumer
-    let subscription: Subscription | undefined;
-    let retry: NodeJS.Timeout | undefined;
-    const start = () => {
-      subscribe({
-        connector: context.infrastructure.rabbitmq!,
-        service: 'audit-service',
-        name: 'activity-recorded',
-        contract: activityRecordedV1,
-        logger,
-        metrics: context.metrics,
-        prefetch: 20,
-        handler: async (event) => {
-          const stored = await inPlatformScope(
-            pool,
-            { reason: 'audit.append', correlationId: event.correlationid, actor: 'audit-service' },
-            (client) => appendRecord(client, event),
-          );
-          if (!stored) logger.debug({ eventId: event.id }, 'duplicate audit event ignored');
-        },
-      })
-        .then((created) => {
-          subscription = created;
-          logger.info({ queue: created.queue }, 'audit consumer started');
-        })
-        .catch((error: unknown) => {
-          logger.warn(
-            { error: { name: (error as Error).name } },
-            'audit consumer could not start; retrying',
-          );
-          retry = setTimeout(start, 2_000);
-          retry.unref();
-        });
-    };
-    start();
-    context.readiness.register('audit-consumer', async () => {
-      if (!subscription)
-        throw Object.assign(new Error('consumer not running'), { code: 'CONSUMER_DOWN' });
-    });
-    context.onShutdown(async () => {
-      clearTimeout(retry);
-      await subscription?.cancel();
-    });
-
-    // ---------------------------------------------------------------- query API
-    app.get(
-      '/v1/audit/events',
-      {
-        schema: { querystring: auditQuerySchema },
-        config: { access: { kind: 'user', permission: 'audit.read' } },
-      },
-      async (request) => {
-        const query = request.query as z.infer<typeof auditQuerySchema>;
-        const { records, nextBefore } = await inPlatformScope(
-          pool,
-          {
-            reason: 'audit.platform-read',
-            correlationId: request.correlationId,
-            actor: request.principal!.userId,
-          },
-          (client) => queryRecords(client, query),
-        );
-        return { data: records, meta: { ...meta(request), nextBefore } };
-      },
-    );
 
     app.get(
       '/v1/tenants/:tenantId/audit/events',
@@ -169,17 +74,14 @@ export const definition = defineService({
       async (request) => {
         const { eventId } = request.params as { eventId: string };
         if (!request.authz!.canAnywhere('audit.read')) await request.authorize('audit.read');
+        const scope = scopeFor(request.authz!, 'audit.read');
+        if (scope.kind === 'all') {
+          throw new AtlasError('FORBIDDEN', {
+            detail: 'Platform-wide audit reads are served by audit-platform-service',
+          });
+        }
         // Row-level security limits the lookup to the issuers the caller may audit.
-        const record = await inAuthorisedScope(
-          pool,
-          scopeFor(request.authz!, 'audit.read'),
-          {
-            reason: 'audit.platform-read',
-            correlationId: request.correlationId,
-            actor: request.principal!.userId,
-          },
-          (client) => findRecord(client, eventId),
-        );
+        const record = await inScope(pool, scope, (client) => findRecord(client, eventId));
         if (!record) throw new AtlasError('NOT_FOUND');
         return { data: record, meta: meta(request) };
       },
@@ -193,22 +95,14 @@ export const definition = defineService({
       },
       async (request) => {
         const { chain } = request.params as z.infer<typeof auditChainParamsSchema>;
-        // A tenant chain is verified in that tenant's scope; only the platform chain needs
-        // platform-wide scope (F-02, D-9).
-        const verify = (client: Queryable) =>
-          verifyChain(client, chainOf(chain === 'platform' ? null : chain));
-        const result =
-          chain === 'platform'
-            ? await inPlatformScope(
-                pool,
-                {
-                  reason: 'audit.platform-read',
-                  correlationId: request.correlationId,
-                  actor: request.principal!.userId,
-                },
-                verify,
-              )
-            : await inScope(pool, tenantScope(chain), verify);
+        if (chain === 'platform') {
+          throw new AtlasError('FORBIDDEN', {
+            detail: 'The platform chain is verified by audit-platform-service',
+          });
+        }
+        const result = await inScope(pool, tenantScope(chain), (client) =>
+          verifyChain(client, chainOf(chain)),
+        );
         return {
           data: { chain, ...result, verifiedAt: new Date().toISOString() },
           meta: meta(request),

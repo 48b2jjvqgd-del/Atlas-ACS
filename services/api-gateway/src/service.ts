@@ -11,7 +11,6 @@ import {
   type ActivityRecorded,
   type PlatformServices,
   type Principal,
-  type ServiceName,
   type Session,
   type SuccessEnvelope,
 } from '@atlas/contracts';
@@ -42,6 +41,7 @@ import {
   type SessionRecord,
 } from './sessions.js';
 import { forwardablePath } from './upstream-path.js';
+import { upstreamFor } from './upstream-service.js';
 import { ValkeyOutbox } from './valkey-outbox.js';
 
 /**
@@ -66,15 +66,6 @@ const policies = {
   sensitive: { max: 20, timeWindow: 60_000 },
 } as const;
 
-/** Proxied API surface → owning service. Order matters: more specific prefixes first. */
-const routeTable: { pattern: RegExp; service: ServiceName }[] = [
-  { pattern: /^\/v1\/tenants\/[^/]+\/users(\/|$|\?)/, service: 'identity-service' },
-  { pattern: /^\/v1\/tenants\/[^/]+\/audit(\/|$|\?)/, service: 'audit-service' },
-  { pattern: /^\/v1\/tenants(\/|$|\?)/, service: 'issuer-service' },
-  { pattern: /^\/v1\/identity\//, service: 'identity-service' },
-  { pattern: /^\/v1\/audit\//, service: 'audit-service' },
-];
-
 const sensitiveRoutes: { method: 'POST' | 'PUT'; url: string }[] = [
   { method: 'PUT', url: '/v1/tenants/:tenantId/configuration' },
   { method: 'POST', url: '/v1/tenants/:tenantId/status' },
@@ -95,7 +86,7 @@ export const definition = defineService({
   name: 'api-gateway',
   version: readPackageVersion(import.meta.url),
   dependencies: ['valkey', 'rabbitmq'],
-  security: { calls: ['identity-service', 'issuer-service', 'audit-service'] },
+  security: { calls: ['identity-platform-service'] },
   configShape: {
     /** Browser origins permitted to call the gateway. Never "*". */
     CORS_ALLOWED_ORIGINS: commaListSchema
@@ -141,7 +132,7 @@ export const definition = defineService({
       allowHttp: config.ATLAS_ENV !== 'production',
     });
     const principals = createRemotePrincipalResolver({
-      identityService: context.clients['identity-service']!,
+      principalService: context.clients['identity-platform-service']!,
     });
 
     // ---- Audit events go through a durable Valkey outbox to RabbitMQ.
@@ -524,10 +515,12 @@ export const definition = defineService({
           return fail('token-exchange-failed');
         }
 
-        const response = await context.clients['identity-service']!.post<{ data: Principal }>(
-          `/v1/internal/principals/${encodeURIComponent(signedIn.subject)}/sign-ins`,
-          { correlationId: request.correlationId, acceptStatus: (s) => s === 200 || s === 404 },
-        );
+        const response = await context.clients['identity-platform-service']!.post<{
+          data: Principal;
+        }>(`/v1/internal/principals/${encodeURIComponent(signedIn.subject)}/sign-ins`, {
+          correlationId: request.correlationId,
+          acceptStatus: (s) => s === 200 || s === 404,
+        });
         if (response.status === 404) return fail('no-account');
         if (response.body.data.status !== 'active') return fail('account-disabled');
         principals.invalidate(signedIn.subject);
@@ -820,21 +813,15 @@ export const definition = defineService({
       if (!forwardable) throw new AtlasError('NOT_FOUND');
       const { pathname } = forwardable;
       const path = `${pathname}${forwardable.search}`;
-      let target = routeTable.find((entry) => entry.pattern.test(pathname))?.service;
-      if (!target || !SESSION_PATHS.test(pathname)) throw new AtlasError('NOT_FOUND');
+      if (!SESSION_PATHS.test(pathname)) throw new AtlasError('NOT_FOUND');
       const session = await requireSession(request, reply);
       await checkCsrf(request, session.record);
 
-      // The platform-wide issuer listing is answered by the process that holds the platform
-      // database login; issuer-service cannot answer it (D-9, ADR-042). Both check the caller again.
-      if (
-        target === 'issuer-service' &&
-        pathname === '/v1/tenants' &&
-        request.method === 'GET' &&
-        authorizer(await principalOf(request, session)).tenantIds('issuer.read') === 'all'
-      ) {
-        target = 'issuer-platform-service';
-      }
+      const target = await upstreamFor(request.method, pathname, async (permission) => {
+        const principal = await principalOf(request, session);
+        return authorizer(principal).tenantIds(permission) === 'all';
+      });
+      if (!target) throw new AtlasError('NOT_FOUND');
 
       // View as issuer is read-only (ADR-040). The services refuse writes too; this is the edge.
       const { viewAs } = session.record;

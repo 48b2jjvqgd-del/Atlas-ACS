@@ -111,6 +111,20 @@ export const serviceCatalog = {
     summary: 'Platform-wide issuer work: outbox relay, offboarding completion, issuer listing.',
     dataStores: { postgresSchema: null, postgresPlatformScope: false, valkeyPrefix: null },
   },
+  // Holds identity-service's platform login and the identity provider's administration role.
+  'identity-platform-service': {
+    port: 4014,
+    domain: 'platform',
+    summary: 'Platform-wide identity work: principals, platform users, invitations, outbox relay.',
+    dataStores: { postgresSchema: null, postgresPlatformScope: false, valkeyPrefix: null },
+  },
+  // Holds audit-service's platform login.
+  'audit-platform-service': {
+    port: 4015,
+    domain: 'insight',
+    summary: 'Writes the audit trail from platform events; platform-wide audit queries.',
+    dataStores: { postgresSchema: null, postgresPlatformScope: false, valkeyPrefix: null },
+  },
 } as const;
 
 export type ServiceName = keyof typeof serviceCatalog;
@@ -119,11 +133,17 @@ export type ServiceName = keyof typeof serviceCatalog;
  * Privileged processes (D-9, ADR-042): process → the service whose schema and platform database
  * login it uses. The service itself then has its ordinary login only, and refuses to start when it
  * is given the platform one, so a compromised request handler has no privileged credential to
- * steal. The process has its own service identity; the identity provider lets only api-gateway
- * obtain a token for it.
+ * steal. Each process has its own service identity. The identity provider lets only api-gateway
+ * obtain a token for the issuer and audit ones; identity-platform-service resolves principals, so
+ * every service that checks a user may call that route of it, and only the gateway the others.
+ *
+ * Every service that declares platform-wide scope now has one (owner instruction, 16 December
+ * 2026): no process that answers issuer requests holds a platform login.
  */
 export const platformProcesses = {
   'issuer-platform-service': 'issuer-service',
+  'identity-platform-service': 'identity-service',
+  'audit-platform-service': 'audit-service',
 } as const satisfies Partial<Record<ServiceName, ServiceName>>;
 
 /** The service a privileged process works for, or undefined for an ordinary service. */

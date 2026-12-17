@@ -16,7 +16,7 @@ import {
  *    factor, and makes the provider demand TOTP enrolment at the next sign-in.
  *
  * Fresh synthetic accounts are created at Keycloak with a known password (through the
- * identity-service admin client), then linked to ATLAS by inviting the same address.
+ * identity-platform-service admin client), then linked to ATLAS by inviting the same address.
  */
 const realmAdmin = `${KEYCLOAK}/admin/realms/atlas`;
 const created: string[] = [];
@@ -27,8 +27,8 @@ async function adminToken(): Promise<string> {
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       grant_type: 'client_credentials',
-      client_id: 'atlas-svc-identity-service',
-      client_secret: process.env.KEYCLOAK_CLIENT_SECRET_IDENTITY_SERVICE!,
+      client_id: 'atlas-svc-identity-platform-service',
+      client_secret: process.env.KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE!,
     }),
   });
   return ((await response.json()) as { access_token: string }).access_token;

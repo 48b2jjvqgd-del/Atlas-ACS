@@ -1,6 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { permissionKeys, permissionAllowsScope, type Principal } from '@atlas/contracts';
-import { createIdentityService } from '@atlas/identity-service/service';
 import { definition as issuerService } from '@atlas/issuer-service/service';
 import { createService } from '@atlas/service-kit';
 import {
@@ -12,7 +11,7 @@ import {
 import { atlasEnvironments } from '@atlas/shared';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, withClient, type TestDatabase } from './database.js';
-import { infrastructure } from './env.js';
+import { startIdentity } from './identity.js';
 
 /**
  * Finding 2: Stage 1A cannot create non-synthetic issuer or user records, whatever ATLAS_ENV says.
@@ -44,15 +43,11 @@ const baseEnv = (environment: string, service: string) => ({
   LOG_LEVEL: 'silent',
   PORT: '0',
   DATABASE_URL: db.roleUrl(service),
-  // issuer-service refuses a platform login (D-9); identity-service needs one.
-  ...(service === 'issuer-service' ? {} : { PLATFORM_DATABASE_URL: db.platformRoleUrl(service) }),
-  RABBITMQ_URL: infrastructure.rabbitmqUrl,
   OIDC_ISSUER_URL: TEST_ISSUER,
   SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
-  IDP_ADMIN_ENABLED: 'false',
 });
 
-async function headersFor(audience: 'issuer-service' | 'identity-service') {
+async function headersFor(audience: 'issuer-service') {
   return {
     authorization: `Bearer ${await issuer.serviceToken('api-gateway', audience)}`,
     'x-atlas-user-token': await issuer.userToken(ADMIN, { amr: ['pwd', 'otp'] }),
@@ -71,11 +66,13 @@ describe('synthetic-only records in every environment (Finding 2)', () => {
       const issuers = await createService(issuerService, baseEnv(environment, 'issuer-service'), {
         overrides: { ...overrides, tokens: issuer.tokenProvider('issuer-service') },
       });
-      const identity = await createService(
-        createIdentityService({ identityProvider: null }),
-        baseEnv(environment, 'identity-service'),
-        { overrides: { ...overrides, tokens: issuer.tokenProvider('identity-service') } },
-      );
+      const identity = await startIdentity({
+        db,
+        tokens: issuer,
+        actors: { [ADMIN]: admin },
+        identityProvider: null,
+        env: { ATLAS_ENV: environment },
+      });
       try {
         const created = await issuers.app.inject({
           method: 'POST',
@@ -90,29 +87,19 @@ describe('synthetic-only records in every environment (Finding 2)', () => {
         expect(created.statusCode, created.body).toBe(201);
         expect(created.json().data.isSynthetic).toBe(true);
 
-        const invited = await identity.app.inject({
-          method: 'POST',
-          url: '/v1/identity/platform-users',
-          headers: await headersFor('identity-service'),
-          payload: {
-            email: `user.${environment}.${suffix}@synthetic.test`,
-            displayName: 'Synthetic User',
-            roles: ['technical-administrator'],
-          },
+        const invited = await identity.request(ADMIN, 'POST', '/v1/identity/platform-users', {
+          email: `user.${environment}.${suffix}@synthetic.test`,
+          displayName: 'Synthetic User',
+          roles: ['technical-administrator'],
         });
         expect(invited.statusCode, invited.body).toBe(201);
         expect(invited.json().data.isSynthetic).toBe(true);
 
         // Real-looking contact details are refused at the API as well as in the database.
-        const realEmail = await identity.app.inject({
-          method: 'POST',
-          url: '/v1/identity/platform-users',
-          headers: await headersFor('identity-service'),
-          payload: {
-            email: `someone.${suffix}@gmail.com`,
-            displayName: 'Real?',
-            roles: ['technical-administrator'],
-          },
+        const realEmail = await identity.request(ADMIN, 'POST', '/v1/identity/platform-users', {
+          email: `someone.${suffix}@gmail.com`,
+          displayName: 'Real?',
+          roles: ['technical-administrator'],
         });
         expect(realEmail.statusCode).toBe(400);
         const realContact = await issuers.app.inject({

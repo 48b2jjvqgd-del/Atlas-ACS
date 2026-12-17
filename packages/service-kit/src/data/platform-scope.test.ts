@@ -60,31 +60,32 @@ const declared: Record<
     register: ['P2'],
     why: 'recordDetached: access-denied events that belong to no tenant (platform chain)',
   },
-  'services/audit-service/src/service.ts': {
-    tokens: { inPlatformScope: 5, inAuthorisedScope: 2 },
+  // audit-service, identity-service and issuer-service are absent: the processes that answer issuer
+  // requests hold no platform login (D-9, ADR-042).
+  'services/audit-platform-service/src/service.ts': {
+    tokens: { inPlatformScope: 5 },
     reasons: ['audit.append', 'audit.platform-read'],
     register: ['P3a', 'P3b'],
     why: 'audit consumer appends every chain; platform audit reads and verification',
   },
-  'services/identity-service/src/service.ts': {
+  'services/identity-platform-service/src/service.ts': {
     tokens: { inPlatformScope: 10 },
     reasons: ['identity.account-status', 'identity.platform-administration', 'principal.resolve'],
     register: ['P4a', 'P4b', 'P4c'],
     why: 'principal resolution, platform user/role administration, account status',
   },
-  'services/identity-service/src/idp-events.ts': {
+  'services/identity-platform-service/src/idp-events.ts': {
     tokens: { inPlatformScope: 2 },
     reasons: ['idp.event-sync'],
     register: ['P5'],
     why: 'IdP event sync maps events to any user',
   },
-  'services/identity-service/src/invitations.ts': {
+  'services/identity-platform-service/src/invitation-worker.ts': {
     tokens: { inPlatformScope: 2 },
     reasons: ['invitation.due-scan'],
     register: ['P8'],
     why: 'invitation worker finds due invitation ids; each runs in its issuer’s scope (ADR-043)',
   },
-  // issuer-service itself is absent: the request process holds no platform login (D-9, ADR-042).
   'services/issuer-platform-service/src/service.ts': {
     tokens: { inPlatformScope: 3 },
     reasons: ['issuer.platform-read', 'offboarding.due-scan'],

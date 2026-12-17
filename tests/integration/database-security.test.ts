@@ -477,7 +477,7 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
     });
   });
 
-  it('hides platform-level and other tenants’ audit records, and allows appends only platform-wide', async () => {
+  it('hides platform-level and other tenants’ audit records, and lets the request login append nothing', async () => {
     await withClient(db.roleUrl('audit-service'), async (client) => {
       const tenantView = await scoped(client, 'audit', 'tenant', [TENANT_B], () =>
         client.query('SELECT tenant_id FROM audit.audit_record'),
@@ -495,7 +495,7 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
             [randomUUID(), TENANT_A, 'b'.repeat(64)],
           ),
         ),
-      ).rejects.toThrow(/row-level security/);
+      ).rejects.toThrow(/permission denied/);
     });
   });
 

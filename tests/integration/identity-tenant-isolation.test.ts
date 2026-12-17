@@ -1,19 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { systemRoles, type Permission, type Principal } from '@atlas/contracts';
-import { processDueInvitations } from '@atlas/identity-service/invitations';
-import { createIdentityService } from '@atlas/identity-service/service';
+import { processDueInvitations } from '@atlas/identity-platform-service/invitation-worker';
 import { createLogger } from '@atlas/observability';
-import { createPostgresConnector, createService } from '@atlas/service-kit';
-import {
-  createTestIssuer,
-  principal,
-  staticPrincipals,
-  TEST_ISSUER,
-} from '@atlas/service-kit/testing';
+import { createPostgresConnector } from '@atlas/service-kit';
+import { createTestIssuer, principal } from '@atlas/service-kit/testing';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDatabase, withClient, type TestDatabase } from './database.js';
-import { infrastructure } from './env.js';
+import { startIdentity, type RunningIdentity } from './identity.js';
 
 /**
  * F-02 (gap G-2): identity-service's tenant routes running under the user-directory policies, with
@@ -29,7 +23,7 @@ import { infrastructure } from './env.js';
  */
 let db: TestDatabase;
 let tokens: Awaited<ReturnType<typeof createTestIssuer>>;
-let service: Awaited<ReturnType<typeof createService>>;
+let service: RunningIdentity;
 const TENANT_A = randomUUID();
 const TENANT_B = randomUUID();
 const suffix = randomBytes(3).toString('hex');
@@ -196,31 +190,18 @@ beforeAll(async () => {
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   };
-  service = await createService(
-    createIdentityService({ identityProvider: idp }),
-    {
-      ATLAS_ENV: 'test',
-      LOG_LEVEL: 'silent',
-      PORT: '0',
-      DATABASE_URL: db.roleUrl('identity-service'),
-      PLATFORM_DATABASE_URL: db.platformRoleUrl('identity-service'),
-      RABBITMQ_URL: infrastructure.rabbitmqUrl,
-      OIDC_ISSUER_URL: TEST_ISSUER,
-      SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
-      IDP_EVENT_POLL_INTERVAL_MS: '0',
+  service = await startIdentity({
+    db,
+    tokens,
+    actors,
+    identityProvider: idp,
+    fetch: fakeIssuerFetch,
+    env: {
       INVITATION_INTERVAL_MS: '3600000',
-      // The relay polls in this process too; its statements would mix with those a test records.
+      // The relay polls too; its statements would mix with those a test records.
       OUTBOX_RELAY_INTERVAL_MS: '3600000',
     },
-    {
-      overrides: {
-        keySet: tokens.keySet,
-        principals: staticPrincipals(actors),
-        tokens: tokens.tokenProvider('identity-service'),
-        fetch: fakeIssuerFetch,
-      },
-    },
-  );
+  });
 }, 120_000);
 
 afterAll(async () => {
@@ -236,18 +217,14 @@ async function call(
   actor: string = ids.adminA,
   correlationId?: string,
 ) {
-  const headers = {
-    authorization: `Bearer ${await tokens.serviceToken('api-gateway', 'identity-service')}`,
-    'x-atlas-user-token': await tokens.userToken(actor, { amr: ['pwd', 'otp'] }),
-    ...(correlationId ? { 'x-correlation-id': correlationId } : {}),
-    ...(payload ? { 'content-type': 'application/json' } : {}),
-  };
-  const response = await service.app.inject({
-    method: method as 'GET',
+  const response = await service.request(
+    actor,
+    method,
     url,
-    headers,
-    ...(payload ? { payload: payload as object } : {}),
-  });
+    payload,
+    correlationId ? { 'x-correlation-id': correlationId } : {},
+  );
+
   return {
     status: response.statusCode,
     raw: response.body,

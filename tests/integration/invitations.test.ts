@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import * as worker from '@atlas/identity-platform-service/invitation-worker';
 import * as invitations from '@atlas/identity-service/invitations';
 import { createPostgresConnector, inScope, tenantScope } from '@atlas/service-kit';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -51,7 +52,7 @@ const logger = { info: log('info'), warn: log('warn'), error: log('error') };
 let acceptsUsers: (tenantId: string) => Promise<boolean> = async () => true;
 
 const cycle = () =>
-  invitations.processDueInvitations({
+  worker.processDueInvitations({
     pool: connector.pool,
     idp,
     tenantAcceptsUsers: (tenantId) => acceptsUsers(tenantId),
@@ -155,7 +156,7 @@ describe('invitation worker', () => {
     const { id } = await invite(email);
     provider.down = true;
     const waits: number[] = [];
-    for (let attempt = 1; attempt <= invitations.INVITATION_ALERT_ATTEMPTS; attempt += 1) {
+    for (let attempt = 1; attempt <= worker.INVITATION_ALERT_ATTEMPTS; attempt += 1) {
       expect((await cycle()).failed).toEqual([id]);
       const state = (await row(id))!;
       expect(state).toMatchObject({
@@ -369,7 +370,7 @@ describe('invitation worker', () => {
       entered();
       return new Promise<void>((resolve) => (release = resolve));
     };
-    const stop = invitations.startInvitationWorker({
+    const stop = worker.startInvitationWorker({
       pool: connector.pool,
       idp,
       tenantAcceptsUsers: async () => true,

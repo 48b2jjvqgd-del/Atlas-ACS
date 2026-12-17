@@ -26,26 +26,60 @@ describe('credentials given to containers', () => {
       .filter(([, text]) => /DB_PASSWORD_[A-Z_]+_PLATFORM\b/.test(text))
       .map(([name]) => name);
     expect(holders.sort()).toEqual([
-      'audit-service',
-      'identity-service',
+      'audit-platform-service',
+      'identity-platform-service',
       'issuer-platform-service',
       'migrate',
     ]);
   });
 
-  it('gives issuer-service its ordinary database login only, and no broker or cache credential', () => {
-    const text = services['issuer-service'];
-    expect(text).not.toMatch(/PLATFORM/);
-    expect([...text.matchAll(/DB_PASSWORD_[A-Z_]+/g)].map((m) => m[0])).toEqual([
-      'DB_PASSWORD_ISSUER_SERVICE',
-    ]);
-    // Both would otherwise come from the settings every service shares.
-    expect(text).toMatch(/RABBITMQ_URL: ''/);
-    expect(text).toMatch(/VALKEY_URL: ''/);
+  it.each(['issuer', 'identity', 'audit'])(
+    'gives %s-service its ordinary database login only, and no broker or cache credential',
+    (domain) => {
+      const text = services[`${domain}-service`];
+      expect(text).not.toMatch(/PLATFORM/);
+      expect([...text.matchAll(/DB_PASSWORD_[A-Z_]+/g)].map((m) => m[0])).toEqual([
+        `DB_PASSWORD_${domain.toUpperCase()}_SERVICE`,
+      ]);
+      // Both would otherwise come from the settings every service shares.
+      expect(text).toMatch(/RABBITMQ_URL: ''/);
+      expect(text).toMatch(/VALKEY_URL: ''/);
+    },
+  );
+
+  it.each(['issuer', 'identity', 'audit'])(
+    'gives %s-platform-service its platform login only, and no cache credential',
+    (domain) => {
+      const text = services[`${domain}-platform-service`];
+      expect([...text.matchAll(/DB_PASSWORD_[A-Z_]+/g)].map((m) => m[0])).toEqual([
+        `DB_PASSWORD_${domain.toUpperCase()}_SERVICE_PLATFORM`,
+      ]);
+      expect(text).toMatch(/VALKEY_URL: ''/);
+      expect(text).not.toMatch(/^\s+DATABASE_URL:/m);
+    },
+  );
+
+  const realm = JSON.parse(
+    readFileSync(
+      join(import.meta.dirname, '..', 'infrastructure', 'docker', 'keycloak', 'atlas-realm.json'),
+      'utf8',
+    ),
+  );
+
+  it('gives identity-provider administration to identity-platform-service only', () => {
+    expect(
+      realm.users
+        .filter((user) => user.serviceAccountClientId && user.clientRoles)
+        .map((user) => user.serviceAccountClientId),
+    ).toEqual(['atlas-svc-identity-platform-service']);
   });
 
-  it('gives the privileged issuer process no ordinary login and no cache credential', () => {
-    expect(services['issuer-platform-service']).toMatch(/VALKEY_URL: ''/);
-    expect(services['issuer-platform-service']).not.toMatch(/^\s+DATABASE_URL:/m);
+  it('lets only the gateway obtain a token for the issuer and audit platform processes', () => {
+    const holders = (audience) =>
+      realm.clients
+        .filter((client) => client.optionalClientScopes?.includes(`aud-${audience}`))
+        .map((client) => client.clientId);
+    for (const process of ['issuer-platform-service', 'audit-platform-service'])
+      expect(holders(process), process).toEqual(['atlas-svc-api-gateway']);
   });
 });

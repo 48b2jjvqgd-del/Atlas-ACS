@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Logger } from '@atlas/observability';
 import { inPlatformScope, type AuditWriter } from '@atlas/service-kit';
+import * as repo from '@atlas/identity-service/repository';
 import type pg from 'pg';
 import type { IdentityProviderAdmin } from './identity-provider.js';
-import * as repo from './repository.js';
 
 /**
  * Ingests failed sign-in attempts from the identity provider's event feed into the audit trail.

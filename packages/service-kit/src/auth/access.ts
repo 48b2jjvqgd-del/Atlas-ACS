@@ -26,7 +26,7 @@ import { bearerToken, type TokenVerifier, type VerifiedUserToken } from './token
  *
  *   { access: { kind: 'user', permission: 'issuer.read', tenantParam: 'tenantId' } }
  *       a signed-in user, via an allowed calling service (default: api-gateway). The user's
- *       principal is resolved from identity-service and the permission is checked:
+ *       principal is resolved from identity-platform-service and the permission is checked:
  *         - with tenantParam: within that tenant (platform-wide grants also apply). A user with no
  *           access to the tenant at all receives 404, so another issuer's existence is not disclosed;
  *           a user of that tenant lacking the permission receives 403.

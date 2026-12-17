@@ -44,7 +44,7 @@ x-service-env: &service-env
   OIDC_ISSUER_URL: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}/realms/atlas
   OIDC_INTERNAL_URL: http://keycloak:8080/realms/atlas
   OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-  ATLAS_SERVICE_URLS: api-gateway=http://api-gateway:4000,acs-core=http://acs-core:4001,protocol=http://protocol:4002,visa-adapter=http://visa-adapter:4003,mastercard-adapter=http://mastercard-adapter:4004,fraud-engine=http://fraud-engine:4005,compliance-engine=http://compliance-engine:4006,challenge-engine=http://challenge-engine:4007,issuer-service=http://issuer-service:4008,cardholder-service=http://cardholder-service:4009,identity-service=http://identity-service:4010,reporting-service=http://reporting-service:4011,audit-service=http://audit-service:4012,issuer-platform-service=http://issuer-platform-service:4013
+  ATLAS_SERVICE_URLS: api-gateway=http://api-gateway:4000,acs-core=http://acs-core:4001,protocol=http://protocol:4002,visa-adapter=http://visa-adapter:4003,mastercard-adapter=http://mastercard-adapter:4004,fraud-engine=http://fraud-engine:4005,compliance-engine=http://compliance-engine:4006,challenge-engine=http://challenge-engine:4007,issuer-service=http://issuer-service:4008,cardholder-service=http://cardholder-service:4009,identity-service=http://identity-service:4010,reporting-service=http://reporting-service:4011,audit-service=http://audit-service:4012,issuer-platform-service=http://issuer-platform-service:4013,identity-platform-service=http://identity-platform-service:4014,audit-platform-service=http://audit-platform-service:4015
 
 services:
   # ---------------------------------------------------------------- infrastructure
@@ -205,6 +205,8 @@ services:
       KEYCLOAK_CLIENT_SECRET_ISSUER_SERVICE: ${KEYCLOAK_CLIENT_SECRET_ISSUER_SERVICE:?run pnpm setup:env}
       KEYCLOAK_CLIENT_SECRET_AUDIT_SERVICE: ${KEYCLOAK_CLIENT_SECRET_AUDIT_SERVICE:?run pnpm setup:env}
       KEYCLOAK_CLIENT_SECRET_ISSUER_PLATFORM_SERVICE: ${KEYCLOAK_CLIENT_SECRET_ISSUER_PLATFORM_SERVICE:?run pnpm setup:env}
+      KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE:?run pnpm setup:env}
+      KEYCLOAK_CLIENT_SECRET_AUDIT_PLATFORM_SERVICE: ${KEYCLOAK_CLIENT_SECRET_AUDIT_PLATFORM_SERVICE:?run pnpm setup:env}
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
       KC_DB_USERNAME: ${POSTGRES_USER:-atlas}
@@ -477,11 +479,32 @@ services:
     image: atlas-acs/identity-service:local
     environment:
       <<: *service-env
+      # No platform database login, broker or cache (D-9): see identity-platform-service.
+      RABBITMQ_URL: ''
+      VALKEY_URL: ''
       PORT: 4010
       DATABASE_URL: postgres://atlas_identity_service:${DB_PASSWORD_IDENTITY_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
-      PLATFORM_DATABASE_URL: postgres://atlas_identity_service_platform:${DB_PASSWORD_IDENTITY_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4010:4010']
+
+  # The only holder of identity-service's platform database login (D-9, ADR-042).
+  identity-platform-service:
+    <<: *service
+    build:
+      {
+        context: .,
+        dockerfile: infrastructure/docker/service.Dockerfile,
+        target: service,
+        args: { SERVICE: identity-platform-service },
+      }
+    image: atlas-acs/identity-platform-service:local
+    environment:
+      <<: *service-env
+      VALKEY_URL: ''
+      PORT: 4014
+      PLATFORM_DATABASE_URL: postgres://atlas_identity_service_platform:${DB_PASSWORD_IDENTITY_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE:?run pnpm setup:env}
+    ports: ['127.0.0.1:4014:4014']
 
   reporting-service:
     <<: *service
@@ -511,11 +534,32 @@ services:
     image: atlas-acs/audit-service:local
     environment:
       <<: *service-env
+      # No platform database login, broker or cache (D-9): see audit-platform-service.
+      RABBITMQ_URL: ''
+      VALKEY_URL: ''
       PORT: 4012
       DATABASE_URL: postgres://atlas_audit_service:${DB_PASSWORD_AUDIT_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
-      PLATFORM_DATABASE_URL: postgres://atlas_audit_service_platform:${DB_PASSWORD_AUDIT_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_AUDIT_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4012:4012']
+
+  # The only holder of audit-service's platform database login (D-9, ADR-042).
+  audit-platform-service:
+    <<: *service
+    build:
+      {
+        context: .,
+        dockerfile: infrastructure/docker/service.Dockerfile,
+        target: service,
+        args: { SERVICE: audit-platform-service },
+      }
+    image: atlas-acs/audit-platform-service:local
+    environment:
+      <<: *service-env
+      VALKEY_URL: ''
+      PORT: 4015
+      PLATFORM_DATABASE_URL: postgres://atlas_audit_service_platform:${DB_PASSWORD_AUDIT_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_AUDIT_PLATFORM_SERVICE:?run pnpm setup:env}
+    ports: ['127.0.0.1:4015:4015']
 
   portal:
     profiles: [services]
