@@ -38,7 +38,7 @@ Valkey keys are namespaced by owner prefix (`atlas:<service>:`), enforced by the
    migration references another owner's schema.
 
 The single-instance, schema-per-service layout is a local and early-stage convenience (see
-[ADR-012](../decisions/DECISIONS.md#adr-012-schema-per-service-in-one-postgresql-instance)). Moving an
+[ADR-012](../decisions/DECISIONS.md#adr-012-schema-per-service-in-one-postgresql-instance--accepted-with-condition)). Moving an
 owner to a dedicated database requires only a different `DATABASE_URL`.
 
 ### Mandatory gate: per-service credentials and restricted permissions — _implemented in Stage 1A_
@@ -106,14 +106,15 @@ Constraints are enforced in the database as well as in the API contract
 
 **identity** (owner identity-service)
 
-| Table                        | Purpose                                                 | Notes                                                                                                                                                                                                                                                                                                                                                                 |
-| ---------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `role`                       | System and custom roles                                 | `scope` platform/tenant; `permissions text[]` checked by trigger against `permission` (known, allowed at the role's scope, no duplicates); system roles written only by the migrator (RLS), synchronised from `@atlas/contracts` (audited)                                                                                                                            |
-| `permission`                 | Permission catalogue                                    | copy of `@atlas/contracts`, written by the migration tool after every run; read-only for identity-service; a deferred trigger refuses changes that would leave a role invalid                                                                                                                                                                                         |
-| `user_account`               | ATLAS users                                             | `idp_subject` links to the IdP; status invited/active/disabled (never back to invited, F-08); no passwords; `is_synthetic` must be true and `email` on a reserved domain (Stage 1A constraints, ADR-033)                                                                                                                                                              |
-| `platform_role_assignment`   | Platform roles                                          | composite FK guarantees only platform-scoped roles                                                                                                                                                                                                                                                                                                                    |
-| `tenant_role_assignment`     | Issuer memberships and roles                            | composite FK guarantees only tenant-scoped roles; `tenant_id` by value; RLS; deferred constraint triggers `issuer_last_administrator` (here and on `user_account` status) keep at least one active `issuer-administrator` per issuer, checked at commit ([migration](../../database/migrations/identity/20261211100000_issuer-last-administrator.sql), F-08, ADR-036) |
-| `idp_event_cursor`, `outbox` | Failed sign-in ingestion position; transactional outbox |                                                                                                                                                                                                                                                                                                                                                                       |
+| Table                        | Purpose                                                 | Notes                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `role`                       | System and custom roles                                 | `scope` platform/tenant; `permissions text[]` checked by trigger against `permission` (known, allowed at the role's scope, no duplicates); system roles written only by the migrator (RLS), synchronised from `@atlas/contracts` (audited)                                                                                                                                      |
+| `permission`                 | Permission catalogue                                    | copy of `@atlas/contracts`, written by the migration tool after every run; read-only for identity-service; a deferred trigger refuses changes that would leave a role invalid                                                                                                                                                                                                   |
+| `user_account`               | ATLAS users                                             | `idp_subject` links to the IdP; status invited/active/disabled (never back to invited, and `last_sign_in_at` never moves back, F-08); no passwords; `is_synthetic` must be true and `email` on a reserved domain (Stage 1A constraints, ADR-033)                                                                                                                                |
+| `platform_role_assignment`   | Platform roles                                          | composite FK guarantees only platform-scoped roles                                                                                                                                                                                                                                                                                                                              |
+| `tenant_role_assignment`     | Issuer memberships and roles                            | composite FK guarantees only tenant-scoped roles; `tenant_id` by value; `member_since` = start of the membership, kept when roles change (ADR-043); RLS; deferred constraint triggers `issuer_last_administrator` (here and on `user_account` status) keep at least one `issuer-administrator` who is active and has signed in since joining, checked at commit (F-08, ADR-036) |
+| `user_invitation`            | Issuer invitations                                      | desired state, one row per issuer and email; processed in the background (`state`, `attempts`, `next_attempt_at`, `leased_until`, `revision`); deleted when withdrawn or after the person signs in (ADR-043); RLS                                                                                                                                                               |
+| `idp_event_cursor`, `outbox` | Failed sign-in ingestion position; transactional outbox |                                                                                                                                                                                                                                                                                                                                                                                 |
 
 **audit** (owner audit-service)
 
@@ -123,32 +124,29 @@ Constraints are enforced in the database as well as in the API contract
 
 **Row-level security (ADR-034).** Each owning schema has a `tenant_context` table (unlogged; one row
 per backend, keyed on the transaction id) that no service role may read or write. The service kit's
-`inScope()` declares the context with `<schema>.begin_tenant_context('all' | 'tenant', tenant_ids)`
-(`SECURITY DEFINER`), at most once per transaction. The policy of each table listed below reads it through
+`inScope()` declares a tenant list with `<schema>.begin_tenant_context('tenant', tenant_ids)`
+(`SECURITY DEFINER`), at most once per transaction; platform-wide scope needs the platform login and
+`begin_platform_context` (ADR-042). The policy of each table listed below reads it through
 `<schema>.tenant_context_all()` / `tenant_context_ids()`, evaluated once per statement. With no
 context declared in the current transaction, no tenant rows are visible. Session settings
 (`set_config`, `SET`) have no effect. Service roles do not own tables, so policies always apply to
 them; the migrator owns them and is not subject to RLS.
 
-| Policy-protected table              | Key         | Notes                                                     |
-| ----------------------------------- | ----------- | --------------------------------------------------------- |
-| `issuer.tenant`                     | `id`        | read and write                                            |
-| `issuer.tenant_configuration`       | `tenant_id` | read and write                                            |
-| `identity.tenant_role_assignment`   | `tenant_id` | read and write                                            |
-| `audit.audit_record`                | `tenant_id` | read; platform rows only platform-wide; insert only `all` |
-| `identity.role` (not tenant-scoped) | `is_system` | service role may write custom roles only                  |
+| Policy-protected table                                           | Key         | Notes                                                                     |
+| ---------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------- |
+| `issuer.tenant`                                                  | `id`        | read and write                                                            |
+| `issuer.tenant_configuration`                                    | `tenant_id` | read and write                                                            |
+| `identity.tenant_role_assignment`                                | `tenant_id` | read and write                                                            |
+| `audit.audit_record`                                             | `tenant_id` | read; platform rows only platform-wide; insert only `all`                 |
+| `identity.user_invitation`                                       | `tenant_id` | read and write (F-02)                                                     |
+| `issuer.outbox`, `identity.outbox`                               | `tenant_id` | a tenant context appends its own rows only; all else platform-wide (F-02) |
+| `identity.user_account`                                          | membership  | visible through a membership in a declared tenant (F-02)                  |
+| `identity.platform_role_assignment`, `identity.idp_event_cursor` | none        | platform-wide only (F-02)                                                 |
+| `identity.role` (not tenant-scoped)                              | `is_system` | service role may write custom roles only                                  |
 
-Tables without RLS are not tenant-scoped in the database: access to them is decided by the service's
-authorisation alone. Two kinds:
-
-- **No tenant data:** `identity.platform_role_assignment`, `identity.permission`,
-  `identity.idp_event_cursor`, the `tenant_context` tables and migration history.
-- **Tenant-attributable data, not protected by RLS (known gap, remediation before Stage 1B):**
-  `issuer.outbox` and `identity.outbox` hold every issuer's event envelopes (tenant id, actor,
-  resource, before/after values of allow-listed fields, invited email addresses) until 7 days after
-  publishing; `identity.user_account` holds every issuer's users (it has no tenant column — membership
-  is in `tenant_role_assignment`). A query mistake or injection in an issuer-scoped request could read
-  them across issuers. See SECURITY_MODEL.md, "Tenant isolation" and "Known limitations".
+Without RLS, because they hold no tenant data: `identity.permission`, the `tenant_context` tables and
+migration history. On `main`, until the F-02 change is merged, `issuer.outbox`, `identity.outbox` and
+`identity.user_account` have no RLS either (SECURITY_MODEL.md, "Tenant isolation").
 
 **Seeds** (`pnpm db:seed`, synthetic only): Northstar Bank (active), Meridian Financial (active) and
 Harbourline Credit Union (onboarding) with configurations; 13 users on the reserved `.test` domain
@@ -160,10 +158,10 @@ identity exists in the realm file and that seeds contain no real-looking card nu
 - **Tenant scoping (rule for new tables).** Every new tenant-owned table carries `tenant_id uuid NOT
 NULL`, is indexed on it, is queried only with a tenant predicate supplied by the authenticated
   context (see [SECURITY_MODEL.md](../security/SECURITY_MODEL.md)), and is protected by row-level
-  security as above. **Stage 1A does not yet meet this rule everywhere.** `audit.audit_record.tenant_id`
-  is nullable (platform chain) by design. `issuer.outbox`, `identity.outbox` and
-  `identity.user_account` have no tenant column and no RLS (final review F-02, a Stage 1B entry
-  condition). The table-by-table state is in SECURITY_MODEL.md, "Row-level security coverage by
+  security as above. `audit.audit_record.tenant_id`
+  is nullable (platform chain) by design. The outboxes have a nullable `tenant_id` generated from the
+  event envelope, and `identity.user_account` is isolated through memberships; both have RLS (ADR-042).
+  How to add a table: [TENANT_ISOLATION_GUIDE.md](../security/TENANT_ISOLATION_GUIDE.md). The table-by-table state is in SECURITY_MODEL.md, "Row-level security coverage by
   table".
 - **BIN ranges** (Stage 1B) will be an `issuer.bin_range` table (tenant-scoped, RLS, non-overlapping
   ranges per scheme), holding **synthetic/test ranges only**.

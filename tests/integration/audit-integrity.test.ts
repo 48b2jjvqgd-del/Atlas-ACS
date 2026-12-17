@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { activityRecordedV1, type ActivityRecorded, type EventEnvelope } from '@atlas/contracts';
 import { appendRecord, chainOf, verifyChain } from '@atlas/audit-service/store';
 import { createLogger } from '@atlas/observability';
-import { buildEnvelope, createPostgresConnector, inScope, systemScope } from '@atlas/service-kit';
+import { buildEnvelope, createPostgresConnector, inPlatformScope } from '@atlas/service-kit';
 import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createTestDatabase, withClient, type TestDatabase } from './database.js';
+import { createTestDatabase, platformFor, withClient, type TestDatabase } from './database.js';
 
 /**
  * Audit integrity against a real database: events are appended exactly as the audit consumer does
@@ -26,6 +26,7 @@ beforeAll(async () => {
   db = await createTestDatabase('audit');
   connector = createPostgresConnector({
     url: db.roleUrl('audit-service'),
+    platformUrl: db.platformRoleUrl('audit-service'),
     applicationName: 'integration-audit',
     logger,
     tenantContextSchema: 'audit',
@@ -58,13 +59,17 @@ async function chainWith(count: number): Promise<{ tenantId: string; ids: string
   for (let n = 0; n < count; n += 1) {
     const envelope = event(tenantId, n);
     ids.push(envelope.id);
-    await inScope(connector.pool, systemScope, (client) => appendRecord(client, envelope));
+    await inPlatformScope(connector.pool, platformFor('audit'), (client) =>
+      appendRecord(client, envelope),
+    );
   }
   return { tenantId, ids };
 }
 
 const verify = (tenantId: string) =>
-  inScope(connector.pool, systemScope, (client) => verifyChain(client, chainOf(tenantId)));
+  inPlatformScope(connector.pool, platformFor('audit'), (client) =>
+    verifyChain(client, chainOf(tenantId)),
+  );
 
 /** Superuser access with triggers disabled for the session: the strongest tampering available. */
 const tamper = (statement: string, values: unknown[]) =>
@@ -80,19 +85,25 @@ describe('audit hash chain', () => {
     expect(first).toMatchObject({ records: 4, valid: true, firstInvalidSequence: null });
 
     const duplicate = event(tenantId, 99);
-    expect(await inScope(connector.pool, systemScope, (c) => appendRecord(c, duplicate))).toBe(
-      true,
-    );
-    expect(await inScope(connector.pool, systemScope, (c) => appendRecord(c, duplicate))).toBe(
-      false,
-    );
+    expect(
+      await inPlatformScope(connector.pool, platformFor('audit'), (c) =>
+        appendRecord(c, duplicate),
+      ),
+    ).toBe(true);
+    expect(
+      await inPlatformScope(connector.pool, platformFor('audit'), (c) =>
+        appendRecord(c, duplicate),
+      ),
+    ).toBe(false);
     expect(await verify(tenantId)).toMatchObject({ records: 5, valid: true });
   });
 
   it('accepts events from registered producers only', async () => {
     const forged = { ...event(randomUUID(), 0), source: 'urn:atlas:service:fraud-engine' };
     await expect(
-      inScope(connector.pool, systemScope, (client) => appendRecord(client, forged)),
+      inPlatformScope(connector.pool, platformFor('audit'), (client) =>
+        appendRecord(client, forged),
+      ),
     ).rejects.toThrow(/unregistered producer/);
   });
 

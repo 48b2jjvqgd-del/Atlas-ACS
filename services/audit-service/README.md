@@ -1,13 +1,13 @@
 # Audit Service (`audit-service`)
 
-> **Stage 1A status:** implemented — consumes `atlas.platform.activity-recorded.v1` (retry, dead-letter,
-> idempotent), stores an append-only SHA-256 hash chain per issuer plus a platform chain, serves the
-> trail (platform and per issuer) and chain verification. Routes: `packages/contracts/src/http/v1/audit.ts`.
+> **Stage 1A status:** implemented — serves each issuer's own trail and the verification of its hash
+> chain, read-only. [audit-platform-service](../audit-platform-service/README.md) writes the trail and answers
+> platform-wide queries (ADR-042). Routes: `packages/contracts/src/http/v1/audit.ts`.
 
 ## Responsibilities
 
 - Append-only, tamper-evident audit trail (schema `audit`).
-- Consumes configuration-change and decision events from every service.
+- Records its own refused requests through `audit.outbox`, like every other producer.
 
 ## Does not own
 
@@ -15,7 +15,7 @@ The audited data itself — it records who changed what, when and why.
 
 ## Infrastructure dependencies
 
-`postgres`, `rabbitmq`. Connection URLs are required configuration when declared; see [docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md).
+`postgres`, on its ordinary login only: it refuses to start with `PLATFORM_DATABASE_URL`. Connection URLs are required configuration when declared; see [docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md).
 
 ## Endpoints
 

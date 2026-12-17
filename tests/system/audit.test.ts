@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MERIDIAN, PORTAL, signedIn } from './client.js';
+import { MERIDIAN, NORTHSTAR, PORTAL, signedIn } from './client.js';
 
 async function waitFor<T>(probe: () => Promise<T | undefined>, timeoutMs = 10_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -48,6 +48,30 @@ describe('audit trail', () => {
       reason: 'tenant-not-accessible',
       permission: 'issuer.configuration.read',
     });
+  });
+
+  it('records refusals of the audit API itself, in the right chain (ADR-042)', async () => {
+    // audit-service cannot write the trail: its refusals go through its outbox and the consumer.
+    const intruder = await signedIn('support@northstar.test');
+    const userId = (await intruder.session()).body.data.principal.userId as string;
+    expect((await intruder.api('GET', `/v1/tenants/${MERIDIAN}/audit/events`)).status).toBe(404);
+    expect((await intruder.api('GET', `/v1/tenants/${NORTHSTAR}/audit/events`)).status).toBe(403);
+    const auditor = await signedIn('super.admin@atlas.test');
+    const found = await waitFor(async () => {
+      const records = (
+        await auditor.api('GET', `/v1/audit/events?actorId=${userId}&action=access.denied&limit=50`)
+      ).body.data as {
+        tenantId: string | null;
+        sourceService: string;
+        metadata: Record<string, unknown>;
+      }[];
+      const own = records.filter((r) => r.sourceService === 'audit-service');
+      const cross = own.find((r) => r.metadata.targetTenantId === MERIDIAN);
+      const forbidden = own.find((r) => r.metadata.reason === 'forbidden');
+      return cross && forbidden ? { cross, forbidden } : undefined;
+    });
+    expect(found.cross.tenantId).toBeNull();
+    expect(found.forbidden.tenantId).toBe(NORTHSTAR);
   });
 
   it('stores no tokens, passwords or session identifiers in audit records', async () => {

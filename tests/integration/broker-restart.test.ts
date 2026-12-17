@@ -16,15 +16,14 @@ import {
   createRabbitMqConnector,
   enqueueEvent,
   EventPublisher,
-  inScope,
+  inPlatformScope,
   OutboxRelay,
   replayDeadLetters,
   subscribe,
-  systemScope,
   type Subscription,
 } from '@atlas/service-kit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createTestDatabase, type TestDatabase } from './database.js';
+import { createTestDatabase, platformFor, type TestDatabase } from './database.js';
 import { infrastructure } from './env.js';
 
 /**
@@ -150,6 +149,7 @@ describe.skipIf(!enabled)('RabbitMQ restart mid-flow (real broker container rest
   it('loses nothing, applies each side effect once, and resumes producers and consumers', async () => {
     const postgres = createPostgresConnector({
       url: db!.roleUrl('issuer-service'),
+      platformUrl: db!.platformRoleUrl('issuer-service'),
       applicationName: 'integration-broker-restart',
       logger,
       tenantContextSchema: 'issuer',
@@ -235,7 +235,7 @@ describe.skipIf(!enabled)('RabbitMQ restart mid-flow (real broker container rest
         correlationId: randomUUID(),
       });
       next += 1;
-      await inScope(postgres.pool, systemScope, (client) =>
+      await inPlatformScope(postgres.pool, platformFor('issuer'), (client) =>
         enqueueEvent(client, 'issuer', envelope),
       );
       committed.push(envelope.id);
@@ -382,14 +382,18 @@ describe.skipIf(!enabled)('RabbitMQ restart mid-flow (real broker container rest
 
     // The producer saw the outage and recovered: rows failed while the broker was down, and every
     // row is now published.
-    const failedDuringOutage = await postgres.pool.query(
-      'SELECT count(*)::int AS n FROM issuer.outbox WHERE id = ANY($1) AND last_error IS NOT NULL',
-      [committed],
+    const failedDuringOutage = await inPlatformScope(postgres.pool, platformFor('issuer'), (c) =>
+      c.query(
+        'SELECT count(*)::int AS n FROM issuer.outbox WHERE id = ANY($1) AND last_error IS NOT NULL',
+        [committed],
+      ),
     );
     expect(failedDuringOutage.rows[0].n).toBeGreaterThan(0);
-    const unpublished = await postgres.pool.query(
-      'SELECT count(*)::int AS n FROM issuer.outbox WHERE id = ANY($1) AND published_at IS NULL',
-      [committed],
+    const unpublished = await inPlatformScope(postgres.pool, platformFor('issuer'), (c) =>
+      c.query(
+        'SELECT count(*)::int AS n FROM issuer.outbox WHERE id = ANY($1) AND published_at IS NULL',
+        [committed],
+      ),
     );
     expect(unpublished.rows[0].n).toBe(0);
     expect(await relay.pending()).toBe(0);

@@ -1,0 +1,26 @@
+tree 987e7e0544af6709a5e423ec47a55a5f18e3c3ec parents 8a541c02640ed9a18d947634f41189227c7b39a8 bc3570c3fa23e62878509cc959e181b26ded4527
+quality-install rc=0 0s
+quality-format rc=0 7s
+quality-lint rc=0 8s
+quality-typecheck rc=0 69s
+quality-unit rc=0 13s
+quality-build rc=0 32s
+quality-smoke rc=0 20s
+quality-json-schema rc=0 0s
+audit rc=0 1s
+containers-compose-config rc=0 0s
+integration-env rc=0 1s
+integration-infra rc=0 12s
+integration-migrate rc=0 2s
+integration-rollback rc=0 2s
+integration-tests rc=0 132s
+e2e rc=0 20s
+system-reset rc=0 0s
+system-build rc=0 309s
+system-image-content rc=0 7s
+containers-gateway-nonroot rc=0 5s
+system-up rc=0 67s
+system-seed rc=0 1s
+system-tests rc=0 155s
+system-journeys rc=0 37s
+done

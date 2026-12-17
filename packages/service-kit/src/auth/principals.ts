@@ -3,7 +3,7 @@ import type { ServiceClient } from '../http-client.js';
 import type { PrincipalResolver } from './access.js';
 
 /**
- * Resolves principals by asking identity-service (the system of record for users, roles and
+ * Resolves principals by asking identity-platform-service (for the system of record for users, roles and
  * memberships), authenticated with this service's own service token.
  *
  * Results are cached briefly per subject so a page of portal requests costs one lookup. The TTL
@@ -11,7 +11,7 @@ import type { PrincipalResolver } from './access.js';
  * additionally ends their sessions at the identity provider, and the gateway refuses new requests.
  */
 export function createRemotePrincipalResolver(options: {
-  identityService: ServiceClient;
+  principalService: ServiceClient;
   ttlMs?: number;
   maxEntries?: number;
 }): PrincipalResolver & { invalidate(subject?: string): void } {
@@ -23,7 +23,7 @@ export function createRemotePrincipalResolver(options: {
     async resolve(subject, context) {
       const hit = cache.get(subject);
       if (hit && hit.expiresAt > Date.now()) return hit.value;
-      const response = await options.identityService.get(
+      const response = await options.principalService.get(
         `/v1/internal/principals/${encodeURIComponent(subject)}`,
         {
           correlationId: context.correlationId,

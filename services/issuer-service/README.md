@@ -16,7 +16,9 @@ Users and permissions (identity-service) or cardholders (cardholder-service).
 
 ## Infrastructure dependencies
 
-`postgres`, `rabbitmq`. Connection URLs are required configuration when declared; see [docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md).
+`postgres`, with the ordinary login only. The service refuses to start if it is given the platform login
+(D-9, ADR-042). Its platform-wide work (event relay, offboarding completion, the platform issuer list) is
+done by [issuer-platform-service](../issuer-platform-service/README.md). Connection URLs are required configuration when declared; see [docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md).
 
 ## Endpoints
 

@@ -10,6 +10,11 @@
       "@atlas/source": "./src/service.ts",
       "types": "./dist/service.d.ts",
       "default": "./dist/service.js"
+    },
+    "./repository": {
+      "@atlas/source": "./src/repository.ts",
+      "types": "./dist/repository.d.ts",
+      "default": "./dist/repository.js"
     }
   },
   "scripts": {

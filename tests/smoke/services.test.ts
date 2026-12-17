@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import {
+  hasPlatformProcess,
   livenessResponseSchema,
   serviceInfoSchema,
   serviceNames,
@@ -19,6 +20,7 @@ import { describe, expect, it } from 'vitest';
 const repositoryRoot = join(import.meta.dirname, '..', '..');
 const unreachableInfrastructure = {
   DATABASE_URL: 'postgres://atlas:smoke@127.0.0.1:1/atlas',
+  PLATFORM_DATABASE_URL: 'postgres://atlas_platform:smoke@127.0.0.1:1/atlas',
   VALKEY_URL: 'redis://:smoke@127.0.0.1:1/0',
   RABBITMQ_URL: 'amqp://atlas:smoke@127.0.0.1:1',
   // Identity provider and secrets (unreachable/dummy): services must still start.
@@ -86,6 +88,8 @@ describe.each(serviceNames)('%s process', (service) => {
     const { child, exited, output } = launch(service, {
       PORT: String(port),
       ...unreachableInfrastructure,
+      // Its platform process holds that login; the service refuses to start with it (D-9).
+      ...(hasPlatformProcess(service) ? { PLATFORM_DATABASE_URL: '' } : {}),
     });
     try {
       const base = `http://127.0.0.1:${port}`;
@@ -118,6 +122,18 @@ describe.each(serviceNames)('%s process', (service) => {
 });
 
 describe('invalid configuration', () => {
+  it.each(['issuer-service', 'identity-service', 'audit-service'] as const)(
+    'refuses to start %s with a platform database login (D-9)',
+    async (service) => {
+      const { exited } = launch(service, { PORT: '0', ...unreachableInfrastructure });
+      const result = await exited;
+      expect(result.code).toBe(1);
+      const report = JSON.parse(result.stderr.trim()) as { issues: { key: string }[] };
+      expect(report.issues.map((issue) => issue.key)).toEqual(['PLATFORM_DATABASE_URL']);
+      expect(result.stderr + result.stdout).not.toContain('atlas_platform:smoke');
+    },
+  );
+
   it('refuses to start, exits non-zero and names the key without echoing the value', async () => {
     const { exited } = launch('acs-core', {
       PORT: 'not-a-port',

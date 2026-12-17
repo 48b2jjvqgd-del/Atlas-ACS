@@ -52,7 +52,8 @@ describe('distributed tracing', () => {
     let services = new Set<string>();
     for (
       let attempt = 0;
-      attempt < 40 && !(services.has('audit-service') && services.has('identity-service'));
+      attempt < 40 &&
+      !(services.has('audit-platform-service') && services.has('identity-platform-service'));
       attempt += 1
     ) {
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -66,22 +67,23 @@ describe('distributed tracing', () => {
       const all = [
         ...gatewaySpans,
         ...(await spansFor('issuer-service', started)),
-        ...(await spansFor('identity-service', started)),
-        ...(await spansFor('audit-service', started)),
+        ...(await spansFor('identity-platform-service', started)),
+        ...(await spansFor('audit-platform-service', started)),
       ].filter(({ span }) => span.traceId === root.span.traceId);
       services = new Set(all.map(({ service }) => service));
-      if (services.has('audit-service')) {
+      if (services.has('audit-platform-service')) {
         expect(
           all.some(
-            ({ service, span }) => service === 'audit-service' && span.name.endsWith(' process'),
+            ({ service, span }) =>
+              service === 'audit-platform-service' && span.name.endsWith(' process'),
           ),
         ).toBe(true);
       }
     }
     expect([...services].sort()).toEqual([
       'api-gateway',
-      'audit-service',
-      'identity-service',
+      'audit-platform-service',
+      'identity-platform-service',
       'issuer-service',
     ]);
   });

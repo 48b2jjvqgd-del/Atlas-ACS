@@ -104,7 +104,7 @@ data only; ATLAS data is untouched).
 pnpm infra:up                                  # PostgreSQL, Valkey, RabbitMQ, ...
 docker compose --profile identity up -d --wait # Keycloak
 pnpm db:provision && pnpm db:migrate && pnpm db:seed
-pnpm dev:services            # all 13 services, watch mode, reading ../../.env
+pnpm dev:services            # all 14 services, watch mode, reading ../../.env
 pnpm dev:portal              # http://localhost:5173 (proxies /api to the gateway on :4000)
 ```
 
@@ -134,22 +134,22 @@ synthetic users. All secrets in the realm file are `${ENV}` placeholders resolve
 
 All ports bind to `127.0.0.1`.
 
-| Port        | Component                                                                                                                                                                                       | URL / notes                                                          |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| 5173        | Portal (Vite dev server)                                                                                                                                                                        | http://localhost:5173                                                |
-| 8080        | Portal (container, nginx)                                                                                                                                                                       | http://localhost:8080                                                |
-| 4000        | api-gateway                                                                                                                                                                                     | http://localhost:4000/v1/platform/services                           |
-| 4001–4012   | acs-core, protocol, visa-adapter, mastercard-adapter, fraud-engine, compliance-engine, challenge-engine, issuer-service, cardholder-service, identity-service, reporting-service, audit-service | `/health/live`, `/health/ready`, `/info`, `/metrics`                 |
-| 5432        | PostgreSQL                                                                                                                                                                                      | `DATABASE_URL` in `.env`                                             |
-| 6379        | Valkey                                                                                                                                                                                          | `VALKEY_URL` in `.env`                                               |
-| 5672        | RabbitMQ (AMQP)                                                                                                                                                                                 | `RABBITMQ_URL` in `.env`                                             |
-| 15672       | RabbitMQ management                                                                                                                                                                             | http://localhost:15672 (user/password in `.env`)                     |
-| 1025 / 8025 | Mailpit SMTP / UI                                                                                                                                                                               | http://localhost:8025                                                |
-| 9090        | Prometheus                                                                                                                                                                                      | http://localhost:9090/targets                                        |
-| 3000        | Grafana                                                                                                                                                                                         | http://localhost:3000 — dashboard _ATLAS → Service Overview_         |
-| 8180        | Keycloak                                                                                                                                                                                        | http://localhost:8180                                                |
-| 16686       | Jaeger UI                                                                                                                                                                                       | http://localhost:16686 — search by service or `atlas.correlation_id` |
-| 4318        | Jaeger OTLP/HTTP                                                                                                                                                                                | `OTEL_EXPORTER_OTLP_ENDPOINT`                                        |
+| Port        | Component                                                                                                                                                                                                                | URL / notes                                                          |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| 5173        | Portal (Vite dev server)                                                                                                                                                                                                 | http://localhost:5173                                                |
+| 8080        | Portal (container, nginx)                                                                                                                                                                                                | http://localhost:8080                                                |
+| 4000        | api-gateway                                                                                                                                                                                                              | http://localhost:4000/v1/platform/services                           |
+| 4001–4013   | acs-core, protocol, visa-adapter, mastercard-adapter, fraud-engine, compliance-engine, challenge-engine, issuer-service, cardholder-service, identity-service, reporting-service, audit-service, issuer-platform-service | `/health/live`, `/health/ready`, `/info`, `/metrics`                 |
+| 5432        | PostgreSQL                                                                                                                                                                                                               | `DATABASE_URL` in `.env`                                             |
+| 6379        | Valkey                                                                                                                                                                                                                   | `VALKEY_URL` in `.env`                                               |
+| 5672        | RabbitMQ (AMQP)                                                                                                                                                                                                          | `RABBITMQ_URL` in `.env`                                             |
+| 15672       | RabbitMQ management                                                                                                                                                                                                      | http://localhost:15672 (user/password in `.env`)                     |
+| 1025 / 8025 | Mailpit SMTP / UI                                                                                                                                                                                                        | http://localhost:8025                                                |
+| 9090        | Prometheus                                                                                                                                                                                                               | http://localhost:9090/targets                                        |
+| 3000        | Grafana                                                                                                                                                                                                                  | http://localhost:3000 — dashboard _ATLAS → Service Overview_         |
+| 8180        | Keycloak                                                                                                                                                                                                                 | http://localhost:8180                                                |
+| 16686       | Jaeger UI                                                                                                                                                                                                                | http://localhost:16686 — search by service or `atlas.correlation_id` |
+| 4318        | Jaeger OTLP/HTTP                                                                                                                                                                                                         | `OTEL_EXPORTER_OTLP_ENDPOINT`                                        |
 
 Prometheus scrapes services both as containers (`atlas-services` job) and as host processes
 (`atlas-services-host`); whichever mode is not in use shows as down.
@@ -183,6 +183,17 @@ pnpm db:rollback --owner issuer --count 2
 Adding a migration: create `database/migrations/<schema>/<UTC yyyymmddhhmmss>_<kebab-name>.sql` with
 `-- Up Migration` and `-- Down Migration` sections. The schema must belong to a service in the catalogue.
 See [DATA_MODEL.md](architecture/DATA_MODEL.md#managing-database-changes).
+A table that holds issuer data needs row-level security and a catalogue entry:
+[TENANT_ISOLATION_GUIDE.md](security/TENANT_ISOLATION_GUIDE.md).
+
+**Upgrading an existing local stack to the F-02 change (ADR-042, ADR-043).**
+
+1. Run `pnpm setup:env`. It adds the missing keys and keeps the rest.
+2. Delete `ISSUER_SERVICE_PLATFORM_DATABASE_URL` from `.env` if it is there (an earlier version of this
+   change added it). issuer-service refuses to start with it.
+3. Run `pnpm identity:reset`: the realm has a new service account for `issuer-platform-service`.
+4. Run `pnpm stack:up`, whose `migrate` job creates the logins and applies the migrations. On the host, use
+   `pnpm db:provision && pnpm db:migrate` before starting the services.
 
 ## Adding a service
 
@@ -210,4 +221,6 @@ See [DATA_MODEL.md](architecture/DATA_MODEL.md#managing-database-changes).
 | One-time code rejected                                              | Codes are single-use and stay usable for at least ~50 s from `pnpm demo:credentials`: run it again for a fresh one           |
 | Account temporarily locked                                          | Keycloak brute-force protection after 5 failures; wait, or clear it in the admin console (Users → Unlock)                    |
 | A service logs `permission denied for schema`                       | It is using another service's credentials, or roles were not provisioned: `pnpm db:provision && pnpm db:migrate`             |
+| issuer-service exits naming `PLATFORM_DATABASE_URL`                 | Only issuer-platform-service may have it: delete `ISSUER_SERVICE_PLATFORM_DATABASE_URL` from `.env`                          |
+| An invited user cannot sign in yet                                  | Invitations are processed in the background, normally within a second; look for `invitation` in the identity-service log     |
 | Portal `502` after recreating the gateway container                 | Fixed in nginx (DNS re-resolution); rebuild the portal image if it predates Stage 1A                                         |

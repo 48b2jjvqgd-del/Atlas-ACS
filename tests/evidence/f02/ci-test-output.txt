@@ -1,0 +1,296 @@
+===== quality-unit
+$ vitest run --project unit
+
+ RUN  v5.1.0 <clone>
+
+
+ Test Files  34 passed (34)
+      Tests  344 passed (344)
+   Start at  13:31:37
+   Duration  12.38s (import 65%, tests 25%, transform 9%, worker 1%)
+
+
+===== quality-smoke
+$ vitest run --project smoke
+
+ RUN  v5.1.0 <clone>
+
+
+ Test Files  1 passed (1)
+      Tests  16 passed (16)
+   Start at  13:32:21
+   Duration  19.60s (tests 99%, import 1%)
+
+
+===== integration-migrate
+$ pnpm --filter @atlas/database migrate provision-roles
+$ tsx --conditions=@atlas/source --env-file-if-exists=../.env src/cli/migrate.ts provision-roles
+provisioned atlas_migrator and 9 service roles in atlas
+$ pnpm --filter @atlas/database migrate up
+$ tsx --conditions=@atlas/source --env-file-if-exists=../.env src/cli/migrate.ts up
+granted acs to atlas_acs_core (read-write)
+granted fraud to atlas_fraud_engine (read-write)
+granted compliance to atlas_compliance_engine (read-write)
+granted challenge to atlas_challenge_engine (read-write)
+granted issuer to atlas_issuer_service (read-write)
+granted issuer to atlas_issuer_service_platform (read-write, platform scope)
+granted cardholder to atlas_cardholder_service (read-write)
+granted identity to atlas_identity_service (read-write)
+granted identity to atlas_identity_service_platform (read-write, platform scope)
+granted reporting to atlas_reporting_service (read-write)
+granted audit to atlas_audit_service (append-only)
+granted audit to atlas_audit_service_platform (append-only, platform scope)
+authorisation catalogue synchronised: +22 ~0 -0 permissions, 10 system roles
+acs: up 20261214110000_tenant-context-foundation
+audit: up 20261109090000_audit-trail, 20261113090000_tenant-context-hardening, 20261214100000_platform-scope-capability
+cardholder: up 20261214110000_tenant-context-foundation
+challenge: up 20261214110000_tenant-context-foundation
+compliance: up 20261214110000_tenant-context-foundation
+fraud: up 20261214110000_tenant-context-foundation
+identity: up 20261109090000_identity-foundations, 20261113090000_tenant-context-hardening, 20261113091000_stage-1a-synthetic-only, 20261113092000_permission-scope-enforcement, 20261114090000_outbox-relay-sequence, 20261214090000_outbox-tenant-isolation, 20261214091000_user-directory-isolation, 20261214100000_platform-scope-capability, 20261215100000_user-invitations
+issuer: up 20261106000000_create-tenant, 20261109090000_issuer-registry-foundations, 20261113090000_tenant-context-hardening, 20261113091000_stage-1a-synthetic-only, 20261114090000_outbox-relay-sequence, 20261211090000_offboarding-grace-period, 20261214090000_outbox-tenant-isolation, 20261214100000_platform-scope-capability, 20261215090000_platform-denial-append
+reporting: up 20261214110000_tenant-context-foundation
+$ pnpm --filter @atlas/database migrate status
+$ tsx --conditions=@atlas/source --env-file-if-exists=../.env src/cli/migrate.ts status
+acs (owner: acs-core) applied=1 pending=0
+audit (owner: audit-service) applied=3 pending=0
+cardholder (owner: cardholder-service) applied=1 pending=0
+challenge (owner: challenge-engine) applied=1 pending=0
+compliance (owner: compliance-engine) applied=1 pending=0
+fraud (owner: fraud-engine) applied=1 pending=0
+identity (owner: identity-service) applied=9 pending=0
+issuer (owner: issuer-service) applied=9 pending=0
+reporting (owner: reporting-service) applied=1 pending=0
+
+===== integration-rollback
+$ pnpm --filter @atlas/database migrate down --owner issuer
+$ tsx --conditions=@atlas/source --env-file-if-exists=../.env src/cli/migrate.ts down --owner issuer
+granted acs to atlas_acs_core (read-write)
+granted fraud to atlas_fraud_engine (read-write)
+granted compliance to atlas_compliance_engine (read-write)
+granted challenge to atlas_challenge_engine (read-write)
+granted issuer to atlas_issuer_service (read-write)
+granted issuer to atlas_issuer_service_platform (read-write, platform scope)
+granted cardholder to atlas_cardholder_service (read-write)
+granted identity to atlas_identity_service (read-write)
+granted identity to atlas_identity_service_platform (read-write, platform scope)
+granted reporting to atlas_reporting_service (read-write)
+granted audit to atlas_audit_service (append-only)
+granted audit to atlas_audit_service_platform (append-only, platform scope)
+authorisation catalogue up to date
+issuer: down 20261215090000_platform-denial-append
+$ pnpm --filter @atlas/database migrate up
+$ tsx --conditions=@atlas/source --env-file-if-exists=../.env src/cli/migrate.ts up
+granted acs to atlas_acs_core (read-write)
+granted fraud to atlas_fraud_engine (read-write)
+granted compliance to atlas_compliance_engine (read-write)
+granted challenge to atlas_challenge_engine (read-write)
+granted issuer to atlas_issuer_service (read-write)
+granted issuer to atlas_issuer_service_platform (read-write, platform scope)
+granted cardholder to atlas_cardholder_service (read-write)
+granted identity to atlas_identity_service (read-write)
+granted identity to atlas_identity_service_platform (read-write, platform scope)
+granted reporting to atlas_reporting_service (read-write)
+granted audit to atlas_audit_service (append-only)
+granted audit to atlas_audit_service_platform (append-only, platform scope)
+authorisation catalogue up to date
+acs: nothing to do
+audit: nothing to do
+cardholder: nothing to do
+challenge: nothing to do
+compliance: nothing to do
+fraud: nothing to do
+identity: nothing to do
+issuer: up 20261215090000_platform-denial-append
+reporting: nothing to do
+
+===== integration-tests
+$ vitest run --project integration
+
+ RUN  v5.1.0 <clone>
+
+(node:199220) DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ |integration| tests/integration/database-tenant-isolation.test.ts (48 tests) 4588ms
+   ✓ platform-wide scope is a separate, catalogued, audited capability (D-9) (12)
+     ✓ keeps the access log out of reach of the services and append-only for its owner 352ms
+ ✓ |integration| tests/integration/database-security.test.ts (35 tests) 2504ms
+ ✓ |integration| tests/integration/identity-tenant-isolation.test.ts (17 tests) 2941ms
+ ✓ |integration| tests/integration/messaging-migration.test.ts (7 tests) 22897ms
+   ✓ Queue topology version 2 and its migration (real broker) (7)
+     ✓ declares at-least-once quorum queues and an unlimited dead-letter queue 325ms
+     ✓ drains version 1 (main, delay queues, poison) without loss, then retires it 8462ms
+     ✓ lets version-1 and version-2 instances coexist: every event applied once 8311ms
+     ✓ rolls back: refuses while version 2 runs; delay-queue messages keep their delay and properties 3342ms
+     ✓ keeps dead letters recoverable: reason, history, replay, failing again, idempotency 1789ms
+ ✓ |integration| tests/integration/outbox-ordering.test.ts (7 tests) 23131ms
+   ✓ outbox ordering: one relay (3)
+     ✓ keeps insertion order through a long broker outage without setting rows aside 13988ms
+   ✓ outbox ordering: poison rows (1)
+     ✓ sets a poison row aside only once a later row publishes, retries it, and never drops it 5375ms
+   ✓ outbox ordering: several relay instances (2)
+     ✓ delivers every event exactly once under concurrent writers and relays, in no guaranteed order 1110ms
+     ✓ re-publishes after a relay crash mid-batch (at-least-once), and a restarted relay finishes the work 326ms
+   ✓ the audit consumer does not depend on order (1)
+     ✓ stores every event once with valid chains, through concurrent relays, retries and duplicates 687ms
+ ✓ |integration| tests/integration/gateway-sessions.test.ts (11 tests) 1110ms
+   ✓ expired sessions still held by Valkey (1)
+     ✓ neither authenticates nor earns a rate-limit bucket, and is destroyed on use 317ms
+ ✓ |integration| tests/integration/broker-restart.test.ts (1 test) 22846ms
+   ✓ RabbitMQ restart mid-flow (real broker container restart) (1)
+     ✓ loses nothing, applies each side effect once, and resumes producers and consumers 21097ms
+ ✓ |integration| tests/integration/invitations.test.ts (16 tests) 2851ms
+   ✓ invitation worker (16)
+     ✓ processes each invitation once when several workers run at the same time 319ms
+ ✓ |integration| tests/integration/offboarding-isolation.test.ts (9 tests) 1812ms
+ ✓ |integration| tests/integration/identity-escalation.test.ts (7 tests) 1813ms
+(node:208562) DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ |integration| tests/integration/migration-verification.test.ts (5 tests) 14621ms
+   ✓ F-02 migration verification (5)
+     ✓ seeds synthetic data, twice, and re-running migrations is a no-op 779ms
+     ✓ rolls back each remediation migration in turn, newest first, and re-applies to the same state 7704ms
+     ✓ restores the pre-D-9 context function when only the D-9 migrations are rolled back 487ms
+     ✓ rolls every owner back completely, leaving only its history table, and re-applies 3720ms
+ ✓ |integration| tests/integration/outbox-resilience.test.ts (2 tests) 2497ms
+   ✓ transactional outbox during a broker outage (2)
+     ✓ keeps, retries and then delivers every committed event exactly once, in order 525ms
+     ✓ sets aside a row that keeps failing, so it cannot block the events behind it 827ms
+ ✓ |integration| tests/integration/messaging-resilience.test.ts (4 tests) 3111ms
+   ✓ RabbitMQ resilience (4)
+     ✓ reconnects and resubscribes after the connection is lost, then keeps consuming 1035ms
+     ✓ retries a failing handler with back-off, then succeeds without loss 850ms
+     ✓ dead-letters an event that keeps failing after the last retry, without hot-looping 441ms
+     ✓ processes a redelivered event once (idempotent consumer keyed on event id) 655ms
+ ✓ |integration| tests/integration/audit-integrity.test.ts (7 tests) 1600ms
+ ✓ |integration| tests/integration/valkey-outbox.test.ts (5 tests) 449ms
+   ✓ gateway Valkey outbox (5)
+     ✓ sets a poison item aside once a later item publishes, re-queues it, and never drops it 376ms
+ ✓ |integration| tests/integration/postgres.test.ts (6 tests) 2956ms
+   ✓ migrations (4)
+     ✓ applies, reports, rolls back and re-applies owner migrations 2743ms
+ ✓ |integration| tests/integration/synthetic-data.test.ts (6 tests) 1968ms
+ ✓ |integration| tests/integration/rabbitmq.test.ts (5 tests) 596ms
+ ✓ |integration| tests/integration/valkey.test.ts (3 tests) 513ms
+   ✓ Valkey connectivity (3)
+     ✓ fails fast rather than queueing commands when authentication fails 302ms
+ ✓ |integration| tests/integration/service-readiness.test.ts (2 tests) 504ms
+   ✓ service readiness against real infrastructure (2)
+     ✓ reports acs-core ready when PostgreSQL, Valkey and RabbitMQ are reachable 425ms
+ ✓ |integration| tests/integration/rate-limit-store.test.ts (1 test) 20ms
+
+ Test Files  21 passed (21)
+      Tests  204 passed (204)
+   Start at  13:32:59
+   Duration  132.43s (tests 89%, import 10%, transform 1%)
+
+
+===== e2e
+$ pnpm --filter @atlas/e2e-tests test
+$ NODE_OPTIONS=--conditions=@atlas/source playwright test
+[WebServer] $ tsc -p tsconfig.json && vite build
+[WebServer] [plugin builtin:vite-reporter]
+[WebServer] (!) Some chunks are larger than 500 kB after minification. Consider:
+[WebServer] - Using dynamic import() to code-split the application
+[WebServer] - Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+[WebServer] - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+[WebServer] $ vite preview
+
+Running 30 tests using 2 workers
+····[WebServer] 1:35:21 PM [vite] http proxy error: /v1/session
+[WebServer] Error: connect ECONNREFUSED 127.0.0.1:4000
+[WebServer]     at TCPConnectWrap.afterConnect [as oncomplete] (node:net:2083:16)
+··[WebServer] 1:35:28 PM [vite] http proxy error: /v1/session
+[WebServer] Error: connect ECONNREFUSED 127.0.0.1:4000
+[WebServer]     at TCPConnectWrap.afterConnect [as oncomplete] (node:net:2083:16)
+··°°°°·······
+  5 skipped
+  25 passed (18.0s)
+::notice title=🎭 Playwright Run Summary::  5 skipped%0A  25 passed (18.0s)
+
+===== system-image-content
+atlas-acs/cardholder-service:local: ok
+atlas-acs/migrator:local: ok
+atlas-acs/compliance-engine:local: ok
+atlas-acs/identity-service:local: ok
+atlas-acs/challenge-engine:local: ok
+atlas-acs/api-gateway:local: ok
+atlas-acs/issuer-platform-service:local: ok
+atlas-acs/issuer-service:local: ok
+atlas-acs/reporting-service:local: ok
+atlas-acs/mastercard-adapter:local: ok
+atlas-acs/protocol:local: ok
+atlas-acs/visa-adapter:local: ok
+atlas-acs/fraud-engine:local: ok
+atlas-acs/acs-core:local: ok
+atlas-acs/audit-service:local: ok
+checked 15
+
+===== containers-gateway-nonroot
+d3376ff92832ad8ba975a8144a2ad475acd3b72cc694c6721531a3abfb6e550d
+curl: (56) Recv failure: Connection reset by peer
+curl: (56) Recv failure: Connection reset by peer
+{"status":"ok","service":"api-gateway"}gw
+gw
+
+===== system-tests
+$ vitest run --project system
+
+ RUN  v5.1.0 <clone>
+
+ ✓ |system| tests/system/issuer-management.test.ts (5 tests) 5252ms
+   ✓ issuer management (5)
+     ✓ creates, edits, activates, suspends and reconfigures an issuer — each change audited 3767ms
+     ✓ offboards only after a grace period, and a pending offboarding can be cancelled (ADR-041) 665ms
+     ✓ assigns an issuer administrator who can then manage only that issuer 547ms
+ ✓ |system| tests/system/service-security.test.ts (8 tests) 23995ms
+   ✓ service-to-service security (8)
+     ✓ lists every issuer for a platform reader and only their own for an issuer user 23445ms
+ ✓ |system| tests/system/account-lifecycle.test.ts (2 tests) 25890ms
+   ✓ account lifecycle (2)
+     ✓ disabling an account ends its access immediately and refuses new sign-ins 12926ms
+     ✓ a user promoted to a platform role gets no platform access until a second factor is enrolled 12930ms
+ ✓ |system| tests/system/tenant-isolation.test.ts (7 tests) 916ms
+   ✓ tenant isolation (7)
+     ✓ admin@northstar.test cannot reach any resource of the other issuer (404, nothing changes) 432ms
+ ✓ |system| tests/system/audit.test.ts (5 tests) 3600ms
+   ✓ audit trail (5)
+     ✓ records sign-in and sign-out 2353ms
+     ✓ records access-denied events, cross-tenant attempts on the platform chain 490ms
+     ✓ verifies the hash chains 692ms
+ ✓ |system| tests/system/authentication.test.ts (7 tests) 29082ms
+   ✓ authentication (OIDC through the gateway) (7)
+     ✓ signs a platform administrator in with password and one-time code, without exposing tokens 28384ms
+ ✓ |system| tests/system/permissions.test.ts (8 tests) 31750ms
+   ✓ role-based access control (backend-enforced) (8)
+     ✓ super.admin@atlas.test has exactly the intended access 29715ms
+     ✓ tech.admin@atlas.test has exactly the intended access 345ms
+     ✓ admin@northstar.test has exactly the intended access 774ms
+ ✓ |system| tests/system/tracing.test.ts (1 test) 2788ms
+   ✓ distributed tracing (1)
+     ✓ follows an issuer creation from the gateway through issuer-service and the audit consumer 2784ms
+ ✓ |system| tests/system/identity-provider.test.ts (2 tests) 28325ms
+   ✓ identity provider (2)
+     ✓ keeps the second factor in amr for the whole session, including refreshed tokens 28243ms
+ ✓ |system| tests/system/rate-limit.test.ts (1 test) 710ms
+   ✓ gateway rate limiting (Valkey-backed) (1)
+     ✓ limits sensitive configuration changes per session, with Retry-After 707ms
+
+ Test Files  10 passed (10)
+      Tests  46 passed (46)
+   Start at  13:42:00
+   Duration  154.73s (tests 100%)
+
+
+===== system-journeys
+$ pnpm --filter @atlas/e2e-tests test:stack
+$ NODE_OPTIONS=--conditions=@atlas/source playwright test -c playwright.stack.config.ts
+
+Running 5 tests using 1 worker
+·
+  5 passed (35.5s)
+::notice title=🎭 Playwright Run Summary::  5 passed (35.5s)
+
+===== audit
+Dependency audit gate passed: no unexcepted high or critical advisories.
+

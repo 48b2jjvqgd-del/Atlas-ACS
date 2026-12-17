@@ -7,6 +7,7 @@ import {
   listPermissionsResponseSchema,
   listPlatformUsersResponseSchema,
   listRolesResponseSchema,
+  invitationAcceptedResponseSchema,
   listTenantUsersResponseSchema,
   listTenantsResponseSchema,
   platformUserSchema,
@@ -110,7 +111,7 @@ export const identity = {
     body: { email: string; displayName: string; roles: string[] },
   ) =>
     api
-      .post(`/v1/tenants/${tenantId}/users`, body, successEnvelope(tenantUserSchema))
+      .post(`/v1/tenants/${tenantId}/users`, body, invitationAcceptedResponseSchema)
       .then((r) => r.data),
   setTenantRoles: (tenantId: string, userId: string, roles: string[]) =>
     api

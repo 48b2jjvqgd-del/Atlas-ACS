@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import type { Logger } from '@atlas/observability';
-import { inScope, systemScope, type AuditWriter } from '@atlas/service-kit';
+import { inPlatformScope, type AuditWriter } from '@atlas/service-kit';
+import * as repo from '@atlas/identity-service/repository';
 import type pg from 'pg';
 import type { IdentityProviderAdmin } from './identity-provider.js';
-import * as repo from './repository.js';
 
 /**
  * Ingests failed sign-in attempts from the identity provider's event feed into the audit trail.
@@ -23,7 +24,13 @@ export function startIdpEventIngestion(options: {
   let running: Promise<void> | undefined;
 
   const cycle = async () => {
-    await inScope(options.pool, systemScope, async (client) => {
+    // Maps provider events to any user: a declared platform-wide operation (D-9, path P5).
+    const declaration = {
+      reason: 'idp.event-sync' as const,
+      correlationId: `idp-sync-${randomUUID()}`,
+      actor: 'identity-service',
+    };
+    await inPlatformScope(options.pool, declaration, async (client) => {
       const since = await repo.readEventCursor(client);
       // On first run only look back one hour, to avoid replaying a long history.
       const from = since > 0 ? since : Date.now() - 3_600_000;

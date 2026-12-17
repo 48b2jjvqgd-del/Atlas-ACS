@@ -7,18 +7,11 @@ import {
   type Principal,
   type TenantStatus,
 } from '@atlas/contracts';
-import { createIdentityService } from '@atlas/identity-service/service';
-import { createService } from '@atlas/service-kit';
-import {
-  createTestIssuer,
-  principal,
-  staticPrincipals,
-  TEST_ISSUER,
-} from '@atlas/service-kit/testing';
+import { createTestIssuer, principal } from '@atlas/service-kit/testing';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, withClient, type TestDatabase } from './database.js';
-import { infrastructure } from './env.js';
+import { startIdentity, type RunningIdentity } from './identity.js';
 
 /**
  * F-08 (ADR-036, revised): issuer-role privilege ceiling and last-issuer-administrator protection,
@@ -36,7 +29,7 @@ import { infrastructure } from './env.js';
  */
 let db: TestDatabase;
 let tokens: Awaited<ReturnType<typeof createTestIssuer>>;
-let service: Awaited<ReturnType<typeof createService>>;
+let service: RunningIdentity;
 
 const suffix = randomBytes(3).toString('hex');
 const tenant: Record<'onboarding' | 'active' | 'suspended' | 'offboarding' | 'offboarded', string> =
@@ -138,7 +131,9 @@ const migrator = <T>(work: (client: pg.Client) => Promise<T>) => withClient(db.m
 async function insertUser(id: string, label: string, status: 'active' | 'invited' = 'active') {
   await migrator((c) =>
     c.query(
-      `INSERT INTO identity.user_account (id, idp_subject, email, display_name, status) VALUES ($1, $2, $3, $4, $5)`,
+      // An active account has signed in since it was created, as recordSignIn leaves it.
+      `INSERT INTO identity.user_account (id, idp_subject, email, display_name, status, last_sign_in_at)
+       VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'active' THEN now() END)`,
       [id, `idp-${id}`, email(label), label, status],
     ),
   );
@@ -147,7 +142,9 @@ async function insertUser(id: string, label: string, status: 'active' | 'invited
 async function grant(userId: string, tenantId: string, role: string) {
   await migrator((c) =>
     c.query(
-      `INSERT INTO identity.tenant_role_assignment (user_id, tenant_id, role_key, granted_by) VALUES ($1, $2, $3, 'test')`,
+      // A member who has signed in since joining: the issuer sees them as active.
+      `INSERT INTO identity.tenant_role_assignment (user_id, tenant_id, role_key, granted_by, member_since)
+       SELECT id, $2, $3, 'test', created_at FROM identity.user_account WHERE id = $1`,
       [userId, tenantId, role],
     ),
   );
@@ -218,11 +215,16 @@ beforeAll(async () => {
     ),
   );
 
-  service = await startService(db.roleUrl('identity-service'));
+  service = await startService();
 }, 120_000);
 
-/** identity-service against the test database, as `databaseUrl`'s role and connection options. */
-async function startService(databaseUrl: string) {
+/** Both identity processes against the test database, with these connection options. */
+async function startService(options = '') {
+  const withOptions = (value: string) => {
+    const url = new URL(value);
+    if (options) url.searchParams.set('options', options);
+    return url.toString();
+  };
   const idp = {
     ensureUser: async () => randomUUID(),
     sendInvitation: async () => true,
@@ -258,27 +260,15 @@ async function startService(databaseUrl: string) {
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
   };
-  return createService(
-    createIdentityService({ identityProvider: idp }),
-    {
-      ATLAS_ENV: 'test',
-      LOG_LEVEL: 'silent',
-      PORT: '0',
-      DATABASE_URL: databaseUrl,
-      RABBITMQ_URL: infrastructure.rabbitmqUrl,
-      OIDC_ISSUER_URL: TEST_ISSUER,
-      SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
-      IDP_EVENT_POLL_INTERVAL_MS: '0',
-    },
-    {
-      overrides: {
-        keySet: tokens.keySet,
-        principals: staticPrincipals(actors),
-        tokens: tokens.tokenProvider('identity-service'),
-        fetch: fakeIssuerFetch,
-      },
-    },
-  );
+  return startIdentity({
+    db,
+    tokens,
+    actors,
+    identityProvider: idp,
+    fetch: fakeIssuerFetch,
+    env: { INVITATION_INTERVAL_MS: '100' },
+    url: withOptions,
+  });
 }
 
 afterAll(async () => {
@@ -292,16 +282,7 @@ async function call(
   url: string,
   payload?: object,
 ) {
-  const response = await service.app.inject({
-    method,
-    url,
-    headers: {
-      authorization: `Bearer ${await tokens.serviceToken('api-gateway', 'identity-service')}`,
-      'x-atlas-user-token': await tokens.userToken(who, { amr: ['pwd', 'otp'] }),
-      ...(payload ? { 'content-type': 'application/json' } : {}),
-    },
-    ...(payload ? { payload } : {}),
-  });
+  const response = await service.request(who, method, url, payload);
   return {
     status: response.statusCode,
     body: (response.body ? response.json() : {}) as { detail?: string; data?: { id?: string } },
@@ -352,8 +333,8 @@ describe('issuer-role privilege ceiling (F-08)', () => {
   });
 
   it('allows an invitation within the caller’s permissions', async () => {
-    expect((await invite(actor.userManager, A, [roleKey.viewer])).status).toBe(201);
-    expect((await invite(actor.issuerAdmin, A, ['fraud-analyst'])).status).toBe(201);
+    expect((await invite(actor.userManager, A, [roleKey.viewer])).status).toBe(202);
+    expect((await invite(actor.issuerAdmin, A, ['fraud-analyst'])).status).toBe(202);
   });
 
   it('refuses a role change that adds a system or custom role beyond the caller’s permissions', async () => {
@@ -406,7 +387,7 @@ describe('issuer-role privilege ceiling (F-08)', () => {
       (await setRoles(actor.platformAdmin, A, member.viewer, ['customer-support'])).status,
     ).toBe(403);
     // A Platform Super Admin holds every permission and can.
-    expect((await invite(actor.superAdmin, A, ['issuer-administrator'])).status).toBe(201);
+    expect((await invite(actor.superAdmin, A, ['issuer-administrator'])).status).toBe(202);
   });
 });
 
@@ -455,7 +436,7 @@ describe('last active issuer administrator (F-08)', () => {
     expect((await setStatus(actor.superAdmin, someone, 'disabled')).status).toBe(200);
     expect((await setStatus(actor.superAdmin, someone, 'active')).status).toBe(200);
     expect((await remove(actor.superAdmin, t, someone)).status).toBe(204);
-    expect((await invite(actor.superAdmin, t, ['reporting-user'])).status).toBe(201);
+    expect((await invite(actor.superAdmin, t, ['reporting-user'])).status).toBe(202);
     // Once it has an active administrator, that administrator is protected.
     const admin = randomUUID();
     await insertUser(admin, `onboarding-admin-${suffix}`);
@@ -468,6 +449,150 @@ describe('last active issuer administrator (F-08)', () => {
     await insertUser(invited, `invited-${suffix}`, 'invited');
     await grant(invited, A, 'issuer-administrator');
     expect((await remove(actor.superAdmin, A, invited)).status).toBe(204);
+  });
+});
+
+// ---------------------------------------------------------------------------- invitations (D-15)
+
+/**
+ * F-08 together with F-02 / D-15 (ADR-043). An issuer must not learn from a refusal, or from its
+ * absence, whether the person it invited already had an account. Every case runs for an email with
+ * no account, an active account elsewhere and a disabled one, and must give the same answers.
+ */
+describe('invitations under the administrator rules disclose nothing (F-08, D-15)', () => {
+  const kinds = ['new', 'active elsewhere', 'disabled elsewhere'] as const;
+
+  async function issuerWith(administrator: boolean) {
+    const t = randomUUID();
+    statusOf.set(t, 'active');
+    const admin = randomUUID();
+    if (administrator) {
+      await insertUser(admin, `inv-admin-${randomBytes(3).toString('hex')}`);
+      await grant(admin, t, 'issuer-administrator');
+    }
+    return { t, admin };
+  }
+
+  /** Invites as administrator, waits for the worker, and returns the id the issuer sees. */
+  async function inviteAdministrator(t: string, kind: (typeof kinds)[number]) {
+    const label = `d15-${randomBytes(4).toString('hex')}`;
+    const address = email(`invitee-${label}`);
+    if (kind !== 'new') {
+      const id = randomUUID();
+      await insertUser(id, `invitee-${label}`);
+      await grant(id, randomUUID(), 'reporting-user');
+      if (kind === 'disabled elsewhere')
+        await migrator((c) =>
+          c.query(`UPDATE identity.user_account SET status = 'disabled' WHERE id = $1`, [id]),
+        );
+    }
+    expect((await invite(actor.superAdmin, t, ['issuer-administrator'], label)).status).toBe(202);
+    const invitation = async () =>
+      (
+        await migrator((c) =>
+          c.query<{ id: string; user_id: string; state: string }>(
+            'SELECT id, user_id, state FROM identity.user_invitation WHERE tenant_id = $1 AND email = $2',
+            [t, address],
+          ),
+        )
+      ).rows[0]!;
+    await expect
+      .poll(async () => (await invitation()).state, { timeout: 10_000 })
+      .toBe('processed');
+    const { id, user_id: userId } = await invitation();
+    return { id, userId };
+  }
+
+  it('withdraws or changes an administrator invitation alike, without another administrator', async () => {
+    const answers = [];
+    for (const kind of kinds) {
+      const first = await issuerWith(false);
+      const withdrawn = await inviteAdministrator(first.t, kind);
+      const second = await issuerWith(false);
+      const changed = await inviteAdministrator(second.t, kind);
+      answers.push({
+        withdraw: (await remove(actor.superAdmin, first.t, withdrawn.id)).status,
+        change: (await setRoles(actor.superAdmin, second.t, changed.id, ['reporting-user'])).status,
+      });
+      expect(await rolesOf(withdrawn.userId, first.t), kind).toEqual([]);
+    }
+    expect(answers).toEqual(kinds.map(() => ({ withdraw: 204, change: 200 })));
+  });
+
+  it('never counts an invited administrator as the one that remains', async () => {
+    for (const kind of kinds) {
+      const { t, admin } = await issuerWith(true);
+      await inviteAdministrator(t, kind);
+      const since = new Date();
+      const answers = [
+        await setRoles(actor.superAdmin, t, admin, ['reporting-user']),
+        await remove(actor.superAdmin, t, admin),
+        await setStatus(actor.superAdmin, admin, 'disabled'),
+      ];
+      expect(
+        answers.map((a) => a.status),
+        kind,
+      ).toEqual([409, 409, 409]);
+      const audited = await refusals(t, 'last-issuer-administrator', since);
+      expect(
+        audited.map((r) => r.metadata.source),
+        kind,
+      ).toEqual(['service', 'service', 'service']);
+    }
+  });
+
+  it('enforces the same in the database, for every kind of account', async () => {
+    for (const kind of kinds) {
+      const { t, admin } = await issuerWith(true);
+      const { userId } = await inviteAdministrator(t, kind);
+      const removeDirectly = (user: string) =>
+        withClient(db.roleUrl('identity-service'), async (client) => {
+          await client.query('BEGIN');
+          await client.query(`SELECT identity.begin_tenant_context('tenant', ARRAY[$1]::uuid[])`, [
+            t,
+          ]);
+          await client.query('DELETE FROM identity.tenant_role_assignment WHERE user_id = $1', [
+            user,
+          ]);
+          return client.query('COMMIT').then(
+            () => 'committed',
+            (error: { constraint?: string }) => error.constraint,
+          );
+        });
+      expect(await removeDirectly(admin), kind).toBe('issuer_last_administrator');
+      expect(await removeDirectly(userId), kind).toBe('committed');
+    }
+  });
+
+  it('counts and protects the invited administrator from their next sign-in on', async () => {
+    const { t, admin } = await issuerWith(true);
+    const { id, userId } = await inviteAdministrator(t, 'active elsewhere');
+    await migrator((c) =>
+      c.query(`UPDATE identity.user_account SET last_sign_in_at = now() WHERE id = $1`, [userId]),
+    );
+    expect((await setRoles(actor.superAdmin, t, admin, ['reporting-user'])).status).toBe(200);
+    // Now the only administrator, whichever id is used: the invitation's (while it lasts) or their own.
+    expect([404, 409]).toContain((await remove(actor.superAdmin, t, id)).status);
+    expect((await remove(actor.superAdmin, t, userId)).status).toBe(409);
+    expect(await rolesOf(userId, t)).toEqual(['issuer-administrator']);
+  });
+
+  it('applies the ceiling when an invitation is made, changed or withdrawn', async () => {
+    const { t } = await issuerWith(true);
+    actors[actor.userManager]!.tenants.push({
+      tenantId: t,
+      roles: [roleKey.userManager],
+      permissions: userManagerPermissions,
+    });
+    for (const kind of kinds) {
+      const { id } = await inviteAdministrator(t, kind);
+      const since = new Date();
+      expect((await invite(actor.userManager, t, ['fraud-manager'])).status).toBe(403);
+      expect((await setRoles(actor.userManager, t, id, [roleKey.viewer])).status, kind).toBe(403);
+      expect((await remove(actor.userManager, t, id)).status, kind).toBe(403);
+      expect(await refusals(t, 'privilege-ceiling', since)).toHaveLength(3);
+    }
+    expect((await invite(actor.userManager, t, [roleKey.viewer])).status).toBe(202);
   });
 });
 
@@ -526,13 +651,14 @@ describe('concurrent administrator demotions (F-08)', () => {
 // ---------------------------------------------------------------------------- database
 
 describe('database enforcement of the last administrator (F-08)', () => {
-  /** A transaction as identity-service's own database role, with platform-wide tenant context. */
+  /** A transaction on identity-service's platform login, with platform-wide context (D-9). */
+  const platformContext = `SELECT identity.begin_platform_context('identity.account-status', 'ceiling-test')`;
   async function asService(work: (client: pg.Client) => Promise<void>) {
-    const client = new pg.Client({ connectionString: db.roleUrl('identity-service') });
+    const client = new pg.Client({ connectionString: db.platformRoleUrl('identity-service') });
     await client.connect();
     try {
       await client.query('BEGIN');
-      await client.query(`SELECT identity.begin_tenant_context('all', '{}'::uuid[])`);
+      await client.query(platformContext);
       await work(client);
       await client.query('COMMIT');
     } catch (error) {
@@ -598,7 +724,10 @@ describe('database enforcement of the last administrator (F-08)', () => {
         [id, t],
       );
       await c.query(
-        `INSERT INTO identity.tenant_role_assignment (user_id, tenant_id, role_key, granted_by) VALUES ($1, $2, 'issuer-administrator', 'test'), ($1, $2, 'fraud-analyst', 'test')`,
+        `INSERT INTO identity.tenant_role_assignment (user_id, tenant_id, role_key, granted_by, member_since)
+         SELECT id, $2, role, 'test', created_at
+           FROM identity.user_account, unnest(ARRAY['issuer-administrator', 'fraud-analyst']) role
+          WHERE id = $1`,
         [id, t],
       );
     });
@@ -616,23 +745,51 @@ describe('database enforcement of the last administrator (F-08)', () => {
     ).rejects.toMatchObject({ code: '23514', constraint: 'user_account_not_reinvited' });
   });
 
-  it('sees every membership whatever tenant context the transaction declared', async () => {
-    // The account is the only administrator of t; the transaction is scoped to another issuer.
-    const { t, id } = await soleAdmin();
-    const client = new pg.Client(db.roleUrl('identity-service'));
-    await client.connect();
-    try {
+  it('cannot be avoided from another issuer’s tenant context', async () => {
+    // Scoped to another issuer, row-level security (F-02) hides the account: nothing changes.
+    const { id } = await soleAdmin();
+    await withClient(db.roleUrl('identity-service'), async (client) => {
       await client.query('BEGIN');
       await client.query(`SELECT identity.begin_tenant_context('tenant', ARRAY[$1]::uuid[])`, [
         randomUUID(),
       ]);
-      await client.query(`UPDATE identity.user_account SET status = 'disabled' WHERE id = $1`, [
-        id,
-      ]);
-      await expect(client.query('COMMIT')).rejects.toMatchObject({ ...violation, detail: t });
-    } finally {
-      await client.end();
+      const changed = await client.query(
+        `UPDATE identity.user_account SET status = 'disabled' WHERE id = $1`,
+        [id],
+      );
+      expect(changed.rowCount).toBe(0);
+      await client.query('COMMIT');
+    });
+    expect(await statusOfUser(id)).toBe('active');
+  });
+
+  it('refuses moving the last sign-in backwards, which would bypass the check', async () => {
+    const { id } = await soleAdmin();
+    for (const value of ['NULL', "last_sign_in_at - interval '1 hour'"]) {
+      await expect(
+        asService((c) =>
+          c
+            .query(`UPDATE identity.user_account SET last_sign_in_at = ${value} WHERE id = $1`, [
+              id,
+            ])
+            .then(() => undefined),
+        ),
+      ).rejects.toMatchObject({ code: '23514', constraint: 'user_account_last_sign_in_forward' });
     }
+  });
+
+  it('refuses restarting the last administrator’s membership, which would bypass the check', async () => {
+    const { id } = await soleAdmin();
+    await expect(
+      asService((c) =>
+        c
+          .query(
+            `UPDATE identity.tenant_role_assignment SET member_since = now() + interval '1 hour' WHERE user_id = $1`,
+            [id],
+          )
+          .then(() => undefined),
+      ),
+    ).rejects.toMatchObject(violation);
   });
 
   it('refuses deleting the account of the last active administrator (cascade)', async () => {
@@ -650,11 +807,11 @@ describe('database enforcement of the last administrator (F-08)', () => {
     const second = randomUUID();
     await insertUser(second, `rr-${randomBytes(3).toString('hex')}`);
     await grant(second, t, 'issuer-administrator');
-    const client = new pg.Client(db.roleUrl('identity-service'));
+    const client = new pg.Client(db.platformRoleUrl('identity-service'));
     await client.connect();
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
-      await client.query(`SELECT identity.begin_tenant_context('all', '{}'::uuid[])`);
+      await client.query(platformContext);
       await client.query('DELETE FROM identity.tenant_role_assignment WHERE user_id = $1', [id]);
       const refusal = await client.query('COMMIT').then(
         () => undefined,
@@ -676,21 +833,15 @@ describe('database enforcement of the last administrator (F-08)', () => {
     const second = randomUUID();
     await insertUser(second, `rr-svc-${randomBytes(3).toString('hex')}`);
     await grant(second, t, 'issuer-administrator');
-    const url = new URL(db.roleUrl('identity-service'));
-    url.searchParams.set('options', '-c default_transaction_isolation=repeatable\\ read');
-    const rr = await startService(url.toString());
+    const rr = await startService('-c default_transaction_isolation=repeatable\\ read');
     const since = new Date();
     try {
-      const response = await rr.app.inject({
-        method: 'PUT',
-        url: `/v1/tenants/${t}/users/${id}/roles`,
-        headers: {
-          authorization: `Bearer ${await tokens.serviceToken('api-gateway', 'identity-service')}`,
-          'x-atlas-user-token': await tokens.userToken(actor.superAdmin, { amr: ['pwd', 'otp'] }),
-          'content-type': 'application/json',
-        },
-        payload: { roles: ['fraud-analyst'] },
-      });
+      const response = await rr.request(
+        actor.superAdmin,
+        'PUT',
+        `/v1/tenants/${t}/users/${id}/roles`,
+        { roles: ['fraud-analyst'] },
+      );
       // The service's own check passes (another administrator exists); the database refuses the
       // isolation level at commit and the request fails as an internal error, not a 409.
       expect(response.statusCode).toBe(500);
@@ -803,8 +954,8 @@ describe('database enforcement of the last administrator (F-08)', () => {
       await grant(x, t, 'issuer-administrator');
       await grant(y, t, 'issuer-administrator');
       const clients = [
-        new pg.Client(db.roleUrl('identity-service')),
-        new pg.Client(db.roleUrl('identity-service')),
+        new pg.Client(db.platformRoleUrl('identity-service')),
+        new pg.Client(db.platformRoleUrl('identity-service')),
       ];
       await Promise.all(clients.map((c) => c.connect()));
       try {
@@ -813,7 +964,7 @@ describe('database enforcement of the last administrator (F-08)', () => {
           [clients[1]!, y],
         ] as const) {
           await c.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
-          await c.query(`SELECT identity.begin_tenant_context('all', '{}'::uuid[])`);
+          await c.query(platformContext);
           await c.query('DELETE FROM identity.tenant_role_assignment WHERE user_id = $1', [id]);
         }
         const outcomes = await Promise.allSettled(clients.map((c) => c.query('COMMIT')));
@@ -923,7 +1074,8 @@ describe('account enable and disable across every membership (F-08)', () => {
     const hybrid = await account('hybrid-platform');
     await platformRole(hybrid, 'technical-administrator');
     await grant(hybrid, A, 'customer-support');
-    expect((await setStatus(actor.issuerAdmin, hybrid, 'disabled')).status).toBe(403);
+    // Not even told that the account exists (D-15).
+    expect((await setStatus(actor.issuerAdmin, hybrid, 'disabled')).status).toBe(404);
     expect(await statusOfUser(hybrid)).toBe('active');
   });
 

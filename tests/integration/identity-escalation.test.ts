@@ -5,17 +5,10 @@ import {
   type Permission,
   type Principal,
 } from '@atlas/contracts';
-import { createIdentityService } from '@atlas/identity-service/service';
-import { createService } from '@atlas/service-kit';
-import {
-  createTestIssuer,
-  principal,
-  staticPrincipals,
-  TEST_ISSUER,
-} from '@atlas/service-kit/testing';
+import { createTestIssuer, principal } from '@atlas/service-kit/testing';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, withClient, type TestDatabase } from './database.js';
-import { infrastructure } from './env.js';
+import { startIdentity, type RunningIdentity } from './identity.js';
 
 /**
  * Privilege-escalation guards in identity-service, against a real database:
@@ -25,7 +18,7 @@ import { infrastructure } from './env.js';
  */
 let db: TestDatabase;
 let tokens: Awaited<ReturnType<typeof createTestIssuer>>;
-let service: Awaited<ReturnType<typeof createService>>;
+let service: RunningIdentity;
 const TENANT = randomUUID();
 const ids = {
   superAdmin: randomUUID(),
@@ -135,27 +128,13 @@ beforeAll(async () => {
       }),
       { status: 200, headers: { 'content-type': 'application/json' } },
     );
-  service = await createService(
-    createIdentityService({ identityProvider: idp }),
-    {
-      ATLAS_ENV: 'test',
-      LOG_LEVEL: 'silent',
-      PORT: '0',
-      DATABASE_URL: db.roleUrl('identity-service'),
-      RABBITMQ_URL: infrastructure.rabbitmqUrl,
-      OIDC_ISSUER_URL: TEST_ISSUER,
-      SERVICE_CLIENT_SECRET: 'test-client-secret-0123456789',
-      IDP_EVENT_POLL_INTERVAL_MS: '0',
-    },
-    {
-      overrides: {
-        keySet: tokens.keySet,
-        principals: staticPrincipals(actors),
-        tokens: tokens.tokenProvider('identity-service'),
-        fetch: fakeIssuerFetch,
-      },
-    },
-  );
+  service = await startIdentity({
+    db,
+    tokens,
+    actors,
+    identityProvider: idp,
+    fetch: fakeIssuerFetch,
+  });
 }, 120_000);
 
 afterAll(async () => {
@@ -164,16 +143,7 @@ afterAll(async () => {
 });
 
 async function call(actor: string, method: string, url: string, payload?: unknown) {
-  const response = await service.app.inject({
-    method: method as 'GET',
-    url,
-    headers: {
-      authorization: `Bearer ${await tokens.serviceToken('api-gateway', 'identity-service')}`,
-      'x-atlas-user-token': await tokens.userToken(actor, { amr: ['pwd', 'otp'] }),
-      ...(payload ? { 'content-type': 'application/json' } : {}),
-    },
-    ...(payload ? { payload: payload as object } : {}),
-  });
+  const response = await service.request(actor, method, url, payload);
   return {
     status: response.statusCode,
     body: response.json() as { code?: string; detail?: string; data?: unknown },
