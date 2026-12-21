@@ -2,9 +2,35 @@
 
 Written for: the independent reviewer, and the owner.
 
-**This is the author's own evidence, not independent verification.** All runs were made on 16 December 2026 on
-one development machine, with synthetic data and random credentials, in containers separate from the
-development stack. **GitHub Actions has not run on these commits**, because the branch is not pushed.
+**This is the author's own evidence, not independent verification.**
+
+## Update, 17 to 21 December 2026
+
+The branch is pushed and GitHub Actions runs on it (draft pull request #37). The files below the next heading
+are the earlier record, from 16 December, before the branch was pushed.
+
+| Commit    | What it adds                                                                                                     | GitHub Actions (all six jobs)                                                                                    | Run           |
+| --------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------- |
+| `9f074e4` | F-02 merged with main after PR #35, #32, #33, #34, #38's fix                                                     | 6 of 6 passed                                                                                                    | `49934802485` |
+| `5f1b37e` | identity- and audit-service split (ADR-042)                                                                      | 6 of 6 passed                                                                                                    | `49938971896` |
+| `5961b37` | ADR-039 slice A: dead-letter custody                                                                             | 5 of 6 passed; **Full stack failed at startup**: challenge-engine had no Valkey connection (defect of `5961b37`) | `50924395980` |
+| `23fae32` | Fix: challenge-engine's Valkey connection, and a test that every service's connections match its declared stores | see PR #37                                                                                                       | —             |
+
+Local runs on `5961b37` (isolated stack, RabbitMQ 4.4.1 pinned by digest): typecheck, lint and format clean;
+unit 403 of 403; integration 281 of 281 (23 files, including 24 custody tests); smoke 21 of 21; build clean;
+Compose configuration valid. System and browser tests were left to GitHub Actions.
+
+| File                                                   | What it shows                                                               |
+| ------------------------------------------------------ | --------------------------------------------------------------------------- |
+| [dead-letter-mutations.txt](dead-letter-mutations.txt) | 10 custody controls weakened one at a time: 9 detected, 1 equivalent mutant |
+
+[container-credentials.txt](container-credentials.txt) predates both changes: since `5961b37` no service holds
+the broker administrator credential, and each holds only its own broker user.
+
+## Record of 16 December 2026
+
+All runs were made on 16 December 2026 on one development machine, with synthetic data and random credentials,
+in containers separate from the development stack. GitHub Actions had not run on these commits then.
 
 | File                                                   | What it shows                                                                                          | Commit               |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | -------------------- |

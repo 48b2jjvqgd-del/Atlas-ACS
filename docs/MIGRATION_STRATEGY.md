@@ -93,6 +93,21 @@ and audit services:
 4. Start the new version, including `issuer-platform-service` (without it issuer events are not published,
    offboardings do not complete and platform users see no issuer list), and check `/health/ready` (it checks both database logins) and the relay backlog.
 
+**Process split and dead-letter custody (F-02 branch, ADR-042 and ADR-039 slice A).** Additionally:
+`identity-platform-service`, `audit-platform-service` and `custody-service` with their logins, client
+secrets and broker users; identity-service and audit-service lose their platform URLs. Order:
+
+1. Drain the version-1 queue `audit-service.activity-recorded` with the running release, and wait until
+   `audit-service.activity-recorded.v2` is empty. Messages left in it carry no sender and would be held
+   as unverified dead letters.
+2. Create the broker users and the provisioned topology (in development: recreate the broker).
+3. Stop the services, run `migrate bootstrap` (schema `ops`, `audit.outbox`, the two
+   `append_platform_denial` functions), start every process, including identity-platform-service, which
+   every service needs to resolve users.
+
+Rolling back the `ops` migration is refused while custody holds a message not yet replayed: it would
+be the only copy.
+
 **Rollback.** Stop the services, roll back the application, then each owner
 (`pnpm db:rollback --owner <schema> --count <n>`). Never roll back the D-9 migration alone under running
 services: it restores the older function, with which the ordinary login can declare platform-wide

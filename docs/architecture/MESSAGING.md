@@ -4,13 +4,29 @@ Implementation: [`messaging.ts`](../../packages/service-kit/src/messaging.ts) (t
 [`messaging-migration.ts`](../../packages/service-kit/src/messaging-migration.ts) (operator tooling).
 Decision: ADR-038 (DECISIONS.md). Conventions: CONVENTIONS.md, "Asynchronous (RabbitMQ)".
 
-> **This document describes the current implementation.** The owner has approved a future F-02
-> design (ADR-039; ADR-038 amendment for decision D-10): a separate deploy job will declare topology
-> and runtime services will lose configure permission, and custody replay will replace the direct
-> DLQ replay described below. **None of that is implemented**; this document changes only when the
-> corresponding acceptance gates pass (SECURITY_MODEL "F-02 implementation acceptance matrix"). The
-> RabbitMQ 4.4.0 results under "Evidence" remain valid for the current implementation but do not
-> satisfy F-02 gate AM-17, which requires an owner-approved RabbitMQ 4.4.1 digest.
+> **This document describes the F-02 branch**, which implements ADR-039 slice A: a broker user per
+> service, provisioned topology, authenticated senders and dead-letter custody with audited replay.
+> Its deviations from the approved design, and what slice B adds, are in DECISIONS.md (ADR-039,
+> "Slice A"). Broker tests on the branch run on RabbitMQ 4.4.1 pinned by digest; the 4.4.0 results
+> under "Evidence" are the earlier record.
+
+## Who may do what on the broker (ADR-039, slice A)
+
+- **Users.** Each service connects as `atlas_<service>`, with the rights in
+  [`service-users.txt`](../../infrastructure/docker/rabbitmq/service-users.txt). None may configure:
+  the exchanges, queues and bindings come from
+  [`definitions.json`](../../infrastructure/docker/rabbitmq/definitions.json), which
+  `topology.test.ts` keeps identical to the code. None may write to the default exchange (which reaches
+  every queue by name) or to the dead-letter exchange. Only custody-service may read a dead-letter
+  queue. The administrator user is for operators and tests only.
+- **Senders.** A publisher sets `user-id` to its own user; the broker refuses any other value. A
+  production consumer (`provisioned: true`) processes an event only if that user may speak for the
+  event's `source`: the service itself, or its platform process. Otherwise the event is dead-lettered
+  with `x-atlas-dead-letter-reason: unverified-sender`.
+- **Relays.** A consumer schedules a retry or sets a message aside on its own `<base>.transfer`
+  exchange, under its own user, with the authenticated original sender in `x-atlas-producer` (empty
+  if unknown); custody-service replays on `<base>.replay` in the same way. Only those two are believed
+  about the original sender, and any `x-atlas-producer` a message arrives with is replaced.
 
 ## Delivery model
 
@@ -78,16 +94,24 @@ and the handler's error, and counted (`atlas_messages_consumed_total{outcome="de
 | `x-last-death-reason: delivery_limit`                                                            | Delivery interrupted 20 times (consumer crash or restarts mid-handling) |
 | `x-atlas-dead-lettered-from: <queue>`                                                            | Moved from a version-1 queue by a consumer or the retirement tool       |
 | `x-atlas-death-history` (JSON list), `x-atlas-replays: n`                                        | Replayed `n` times before; one entry per earlier dead-lettering         |
+| `x-atlas-dead-letter-reason: invalid-event`, `unverified-sender` or `handler-failed`             | Set aside by a production consumer, for that reason                     |
 
-**Replay** after the cause is fixed:
+**Custody.** custody-service takes every dead letter off its queue into `ops.dead_letter` and
+acknowledges it only after the commit. The database decides whose it is: an issuer, the platform, or
+nobody (sender not verified, two different issuers named, or not readable). See
+[custody-service](../../services/custody-service/README.md).
 
-```sh
-pnpm --filter @atlas/service-kit messaging-topology replay audit-service.activity-recorded \
-  [--message-id <event id> ...] [--limit <n>]
+**Replay** after the cause is fixed, for one owner at a time, by a holder of
+`platform.dead-letters.replay`, with a reason:
+
+```http
+POST /v1/dead-letters/replays
+{ "owner": "<issuer id>|platform", "ids": ["<dead letter id>", ...], "reason": "..." }
 ```
 
-It moves each selected dead letter to the main queue (confirmed, then acknowledged; unselected ones
-stay). Every property is kept: event id (`messageId`), correlation id, type, trace context. The
+Each replay is recorded in that owner's audit trail in the same transaction as the release, and a
+message can be replayed three times. There is no other replay path: `messaging-topology replay` is
+removed. Every property is kept: event id (`messageId`), correlation id, type, trace context. The
 broker's death headers are moved into `x-atlas-death-history` (when, reason, queue, attempt, `x-death`
 summary), because **RabbitMQ 4 starts a new `x-death` history when a message dies again** — copying
 `x-death` along would lose it (verified). The attempt counter is reset to 1 (a full set of retries).
@@ -198,7 +222,7 @@ recovery of those messages can take a few minutes; they are not lost.
   outbox, in the main queue, in flight, in the delay queues and on their way to the dead-letter queue,
   and while new events are committed; it asserts no loss, each side effect applied once,
   resubscription, outbox recovery, every poison event in the dead-letter queue with its death reason,
-  and replay with the operator tool. It reproduced the version-1 loss (two events in a delay queue
+  and replay by the broker administrator (the product's only replay path is custody-service). It reproduced the version-1 loss (two events in a delay queue
   lost) before the fix. Runs in CI (`CI=true`); locally with `ATLAS_BROKER_RESTART_TEST=1`.
 - `tests/integration/messaging-migration.test.ts`: broker-held arguments; dead letters survive
   inspection; drain of version-1 main, delay queues and poison; coexistence of both versions;

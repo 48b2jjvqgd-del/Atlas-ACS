@@ -2,9 +2,29 @@
 
 Written for: the owner, who decides whether and how to authorise this work.
 
-**Date:** 16 December 2026. **Finding:** dead letters have **no tenant isolation**. Under the owner's
-direction, missing isolation must be remediated before F-02 closes, so **this blocks the closure of F-02**.
-Nothing in this document is implemented.
+**Date:** 16 December 2026. **Finding:** dead letters had **no tenant isolation**. Under the owner's
+direction, missing isolation must be remediated before F-02 closes, so this blocked the closure of F-02.
+
+## Status (17 December 2026): slice A implemented
+
+_Implemented, Tested; not Independently verified._ The owner authorised slice A on 16 December 2026. It is
+commit `5961b37` on `security/f02-tenant-isolation`, tested on RabbitMQ 4.4.1 (pinned by digest) in an
+isolated stack; no shared infrastructure was touched. Each step's "done when", and what shows it:
+
+| Step | Done when                                                         | Result                                                                                                                                                       |
+| ---- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A1   | Every other service is refused on the dead-letter queue           | Passed: consume, get and purge refused for all six other service users; also topology changes, the default and dead-letter exchanges, and a forged `user-id` |
+| A2   | Tenant A cannot reach B's or platform rows, in any state          | Passed: no table privilege for either login; functions refuse another issuer's context, a two-issuer context and platform scope for issuer rows              |
+| A3   | A crash at each step loses nothing                                | Passed: unacknowledged until committed; a failed store and a process stop leave the message on the queue; a redelivery is stored once                        |
+| A4   | Replay without permission refused; audit event in the right chain | Passed: 403 without `platform.dead-letters.replay`; the replay event lands in the owner's chain, with operator and reason; all-or-nothing across owners      |
+
+Tests: `tests/integration/dead-letter-custody.test.ts` (24), plus the catalogue, credential and topology
+tests. Weakening tests: 9 of 10 mutations were detected; the tenth is equivalent (see
+`tests/evidence/f02/dead-letter-mutations.txt`). Deviations from the approved design that need the owner's
+decision are listed in DECISIONS.md, ADR-039 "Slice A"; the most important is that one person can replay
+(two-person approval is slice B), so slice A is not fit for production.
+
+The finding below is kept as it was written.
 
 A dead letter is an event that a consumer could not process after its retries. Today the only such queue is
 `audit-service.activity-recorded.v2.dlq` in RabbitMQ. It can hold audit events of every issuer.

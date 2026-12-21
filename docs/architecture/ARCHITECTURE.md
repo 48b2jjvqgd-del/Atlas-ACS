@@ -1,7 +1,8 @@
 # Architecture
 
 > Stage 0 implemented the structure below as running service skeletons. Stage 1A implements the
-> platform services — api-gateway, identity-service, issuer-service and audit-service — and the
+> platform services — api-gateway, identity-service, issuer-service and audit-service, each domain with
+> a privileged process beside it (ADR-042), and custody-service for dead letters (ADR-039) — and the
 > security, messaging and observability foundations they share. The authentication-path services are
 > still skeletons (Stage 1B onwards).
 
@@ -39,11 +40,14 @@ flowchart LR
     ISP[issuer-platform-service]
     CARD[cardholder-service]
     IDN[identity-service]
+    IDP[identity-platform-service]
+    CUS[custody-service]
   end
 
   subgraph Insight["Insight — event consumers"]
     REP[reporting-service]
     AUD[audit-service]
+    AUP[audit-platform-service]
   end
 
   MQ[(RabbitMQ<br/>atlas.events)]
@@ -118,22 +122,25 @@ isolated by issuer ([finding](../security/F02_DEAD_LETTER_CUSTODY.md)).
 
 ## Services and responsibilities
 
-| Service                   | Domain         | Responsibility (target)                                                                        | Owns                                                          |
-| ------------------------- | -------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `api-gateway`             | edge           | Portal backend-for-frontend: OIDC sign-in, sessions, CSRF, rate limiting, routing to services  | Valkey prefix `atlas:api-gateway:` (sessions, limits, outbox) |
-| `acs-core`                | authentication | Orchestrates the 3DS transaction lifecycle; scheme-agnostic                                    | `acs` schema, Valkey `atlas:acs-core:`                        |
-| `protocol`                | authentication | EMV 3DS message parsing/validation, version negotiation; stateless                             | —                                                             |
-| `visa-adapter`            | scheme         | Visa Secure specifics and DS connectivity                                                      | —                                                             |
-| `mastercard-adapter`      | scheme         | Mastercard Identity Check specifics and DS connectivity                                        | —                                                             |
-| `fraud-engine`            | risk           | Issuer-configurable rules; risk assessment                                                     | `fraud` schema                                                |
-| `compliance-engine`       | risk           | SCA exemptions, scheme/regulatory checks                                                       | `compliance` schema                                           |
-| `challenge-engine`        | authentication | Challenge sessions; authentication-method providers                                            | `challenge` schema, Valkey `atlas:challenge-engine:`          |
-| `issuer-service`          | platform       | Tenant (issuer) registry and issuer configuration                                              | `issuer` schema                                               |
-| `issuer-platform-service` | platform       | Platform-wide issuer work: event relay, offboarding completion, platform issuer list (ADR-042) | — (issuer-service's platform login)                           |
-| `cardholder-service`      | platform       | Cardholder enrolment and registered methods                                                    | `cardholder` schema                                           |
-| `identity-service`        | platform       | Portal users, roles, permissions; OIDC integration                                             | `identity` schema                                             |
-| `reporting-service`       | insight        | Read-optimised projections from events                                                         | `reporting` schema                                            |
-| `audit-service`           | insight        | Append-only, tamper-evident audit trail                                                        | `audit` schema                                                |
+| Service                     | Domain         | Responsibility (target)                                                                                | Owns                                                          |
+| --------------------------- | -------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
+| `api-gateway`               | edge           | Portal backend-for-frontend: OIDC sign-in, sessions, CSRF, rate limiting, routing to services          | Valkey prefix `atlas:api-gateway:` (sessions, limits, outbox) |
+| `acs-core`                  | authentication | Orchestrates the 3DS transaction lifecycle; scheme-agnostic                                            | `acs` schema, Valkey `atlas:acs-core:`                        |
+| `protocol`                  | authentication | EMV 3DS message parsing/validation, version negotiation; stateless                                     | —                                                             |
+| `visa-adapter`              | scheme         | Visa Secure specifics and DS connectivity                                                              | —                                                             |
+| `mastercard-adapter`        | scheme         | Mastercard Identity Check specifics and DS connectivity                                                | —                                                             |
+| `fraud-engine`              | risk           | Issuer-configurable rules; risk assessment                                                             | `fraud` schema                                                |
+| `compliance-engine`         | risk           | SCA exemptions, scheme/regulatory checks                                                               | `compliance` schema                                           |
+| `challenge-engine`          | authentication | Challenge sessions; authentication-method providers                                                    | `challenge` schema, Valkey `atlas:challenge-engine:`          |
+| `issuer-service`            | platform       | Tenant (issuer) registry and issuer configuration                                                      | `issuer` schema                                               |
+| `issuer-platform-service`   | platform       | Platform-wide issuer work: event relay, offboarding completion, platform issuer list (ADR-042)         | — (issuer-service's platform login)                           |
+| `cardholder-service`        | platform       | Cardholder enrolment and registered methods                                                            | `cardholder` schema                                           |
+| `identity-service`          | platform       | Portal users, roles, permissions; OIDC integration                                                     | `identity` schema                                             |
+| `identity-platform-service` | platform       | Principal resolution, platform users and roles, account status, invitations, IdP sync, relay (ADR-042) | — (identity-service's platform login, IdP administration)     |
+| `custody-service`           | platform       | Dead letters: custody per issuer, audited replay by a named operator (ADR-039)                         | `ops` schema (both logins)                                    |
+| `reporting-service`         | insight        | Read-optimised projections from events                                                                 | `reporting` schema                                            |
+| `audit-service`             | insight        | Append-only, tamper-evident audit trail: issuer queries and chain verification                         | `audit` schema (read-only login)                              |
+| `audit-platform-service`    | insight        | Writes the trail from events; platform-wide queries (ADR-042)                                          | — (audit-service's platform login)                            |
 
 The service catalogue in [`packages/contracts/src/services.ts`](../../packages/contracts/src/services.ts) is
 the single source of truth for names, default ports and owned data stores; a unit test asserts that no
@@ -210,7 +217,7 @@ Details — headers, timeouts, retries, topology, delivery guarantees — are in
 | ------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | PostgreSQL 18             | Primary relational store, schema per service                                                          | `postgres:18.6-alpine`                                  |
 | Valkey 9                  | Low-latency transient state (transaction/challenge sessions, rate limits); Redis-protocol compatible  | `valkey/valkey:9.1.3-alpine`                            |
-| RabbitMQ 4                | Event bus (topic exchange, quorum queues, at-least-once dead-lettering; [MESSAGING.md](MESSAGING.md)) | `rabbitmq:4.4.0-management-alpine`                      |
+| RabbitMQ 4                | Event bus (topic exchange, quorum queues, at-least-once dead-lettering; [MESSAGING.md](MESSAGING.md)) | `rabbitmq:4.4.1-management-alpine` (pinned by digest)   |
 | Keycloak 26               | OpenID Connect provider: portal sign-in (with TOTP), service clients, user administration             | `quay.io/keycloak/keycloak:26.8.0`                      |
 | Jaeger 2                  | OTLP trace receiver and trace UI (Stage 1A)                                                           | `jaegertracing/jaeger:2.22.0`                           |
 | Mailpit                   | Captures email locally (future OTP-by-email simulation)                                               | `axllent/mailpit:v1.33.0`                               |

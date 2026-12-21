@@ -59,7 +59,7 @@ Decision log in lightweight ADR form.
 | 036 | Privilege ceiling, no self-change, last-administrator protection             | Proposed (revised for F-08)        |
 | 037 | Event ordering is best effort; consumers idempotent and order-independent    | Proposed (Stage 1A)                |
 | 038 | Quorum delay queues and at-least-once dead-lettering; versioned topology     | Proposed (Stage 1A)                |
-| 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design)                  |
+| 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design); slice A built   |
 | 040 | View as issuer (read-only, narrowed) and take control for platform users     | Proposed (Stage 1A)                |
 | 041 | Offboarding takes effect after a cancellable grace period                    | Proposed (Stage 1A)                |
 | 042 | F-02 tenant isolation; platform-wide scope on its own recorded login (D-9)   | Approved with conditions (F-02)    |
@@ -730,10 +730,15 @@ message dies again.
 This amendment records decision D-10 of ADR-039. The owner approved that decision only; ADR-038 as a
 whole remains _Proposed_ and is not accepted by it.
 
-- **Current behaviour (unchanged until the gates pass):** as described above and in
-  [MESSAGING.md](../architecture/MESSAGING.md). Runtime services declare and bind their own topology
-  with the shared broker account; dead letters are replayed directly from the DLQ with
-  `messaging-topology replay`.
+- **Current behaviour (F-02 branch, ADR-039 slice A, 17 December 2026):** each service connects as its
+  own broker user with no configure permission, and the topology is provisioned from
+  `infrastructure/docker/rabbitmq/definitions.json` when the broker starts. Production consumers check
+  their main queue passively and fail closed if it is missing. `messaging-topology replay` is removed:
+  only custody-service replays. `status`, `retire` and `rollback` stay, run with the broker
+  administrator. On RabbitMQ 4.4.1 a passive declare needs _some_ permission on the object, not
+  configure (tested), so N9-12 does not apply to a queue the user may read; it does apply to the delay
+  and dead-letter queues, which are therefore not checked (a send to a missing one is returned,
+  `mandatory`). Deviations from the approved design are listed under ADR-039, "Slice A".
 - **Approved future design:** runtime services will no longer declare queue topology. A separate
   deploy job, using a `topology_deploy` broker user that exists only in that job, will declare and
   bind the version-2 queues, exchanges and dead-letter arguments, and runtime service users will hold
@@ -746,10 +751,12 @@ whole remains _Proposed_ and is not accepted by it.
   implemented; acceptance gates AM-16, AM-17, AM-19 and AM-20 are open.
 
 **RabbitMQ version.** The broker facts in this ADR were obtained with RabbitMQ 4.4.0 and remain the
-evidence for the current implementation, which runs `rabbitmq:4.4.0-management-alpine` (pinned by tag
-in `compose.yaml`). **4.4.0 evidence does not satisfy F-02 gate AM-17.** AM-17 requires every broker
-verification to pass on RabbitMQ 4.4.1 pinned by an owner-approved immutable digest. No 4.4.1 digest
-has been approved; changing the image reference is a separately authorised configuration step.
+evidence for main, which runs `rabbitmq:4.4.0-management-alpine` (pinned by tag in `compose.yaml`).
+**4.4.0 evidence does not satisfy F-02 gate AM-17.** On the F-02 branch the owner authorised RabbitMQ
+4.4.1 for isolated testing (16 December 2026), and `compose.yaml` pins
+`rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a`.
+Every broker test on the branch has run against that digest. Whether this digest is the one approved
+for AM-17 is for the owner to confirm.
 
 ---
 
@@ -830,9 +837,59 @@ F02-S6 and its acceptance gates (AM-13, AM-18) pass.
 the owner's direction this blocks the closure of F-02. The finding, and the milestone for this ADR, are in
 [F02_DEAD_LETTER_CUSTODY.md](../security/F02_DEAD_LETTER_CUSTODY.md).
 
-**Status.** Design only. Nothing in this ADR is implemented; all 22 acceptance gates are open. This
-ADR does not authorise implementation, and it does not resolve or narrow Stage 1B entry condition 1
-(ROADMAP "Stage 1B entry conditions"), which stays open with the other three.
+**Status.** Design approved. Slice A (below) is implemented on the F-02 branch under the owner's
+authorisation of 16 December 2026; slice B is not. No acceptance gate is claimed as passed until it is
+independently verified. This ADR does not resolve or narrow Stage 1B entry condition 1 (ROADMAP
+"Stage 1B entry conditions"), which stays open with the other three.
+
+#### Slice A: tenant isolation and custody (implemented 17 December 2026, commit `5961b37`)
+
+_Implemented, Tested; not Independently verified._ Authorised by the owner on 16 December 2026 ("slice A
+for dead-letter tenant isolation and custody controls").
+
+- **A1 broker users.** One broker user per service (`infrastructure/docker/rabbitmq/service-users.txt`).
+  None may configure, write to the default or dead-letter exchange, or read a dead-letter queue, except
+  custody-service, which alone reads them. Publishers set `user-id`, which the broker checks; production
+  consumers accept an event only if that sender may speak for its source, and record the real sender
+  when they set a message aside.
+- **A2 custody.** `custody-service` (port 4016, schema `ops`): `ops.dead_letter` and
+  `ops.dead_letter_replay`, forced RLS, no table privilege for either login. Functions serve one owner
+  at a time: one issuer, from that issuer's own context, or the platform, from platform-wide scope,
+  which cannot reach an issuer's rows.
+- **A3 ingest.** A dead letter is acknowledged only after its commit; duplicates are recognised;
+  failures back off. The owner is derived in the database; unverified, conflicting or unreadable
+  messages belong to nobody and cannot be replayed.
+- **A4 replay.** `POST /v1/dead-letters/replays` (`platform.dead-letters.replay`, platform-only): one
+  owner, 1 to 50 messages, a reason. The database releases them only with one matching audit event
+  each, in the same transaction and in that owner's trail. At most 3 replays (D-1); a lost outcome
+  may be retried after 10 minutes (D-4). Direct DLQ replay is removed.
+
+Tests: `tests/integration/dead-letter-custody.test.ts`, `database-tenant-isolation.test.ts`,
+`scripts/compose-secrets.test.mjs`, `packages/service-kit/src/topology.test.ts`; weakening tests in
+`tests/evidence/f02/`.
+
+**Deviations from the approved design. Each needs the owner's approval, or is closed by slice B.**
+
+1. **Function owner.** The custody functions are owned by `atlas_migrator`, like every other schema
+   object, not by a NOLOGIN `atlas_ops_definer`. Forced RLS binds them to the caller's declared context
+   instead. A compromised migration job can read custody payloads.
+2. **One person replays.** Slice A has no approval step: one holder of `platform.dead-letters.replay`
+   replays, with a reason, audited. The approved design requires two people in production, so slice A
+   is not fit for production until slice B.
+3. **Topology from broker definitions.** The broker loads the topology at start (`definitions.json`),
+   not a deploy job with a `topology_deploy` user (D-10). The broker administrator remains, for
+   operators and tests; no service is given it.
+4. **Version-1 drain.** Production consumers no longer drain version-1 queues, which their users may
+   not touch. Those must be drained (by a running main-branch release) before this one is deployed.
+   Messages in flight at the change carry no `user-id` and end in custody as unverified.
+5. **No retention yet.** Payloads and metadata are kept indefinitely; D-2 and D-3 belong to slice B.
+6. **Replay count from a header.** The count is read from `x-atlas-replays`. A sender can only lower
+   it for its own messages; the database refuses a fourth replay of a row it holds.
+7. **custody-service holds both of its logins.** It serves platform staff only and is itself the
+   dedicated process, so it has no separate platform process (unlike issuer, identity and audit).
+
+Not in slice A (slice B): two-person approval, request digests (RFC 8785), WebAuthn `hwk` for approvers,
+discard, retention, the offboarding decision record and break-glass retirement.
 
 ### ADR-040 View as issuer (read-only, narrowed) and take control for platform users — _Proposed_
 
@@ -920,10 +977,12 @@ D-9 (the cooling-off period).
 
 ### ADR-042 F-02 tenant isolation; platform-wide scope on its own recorded login — _Approved with conditions_
 
-**Status (15 December 2026).** The owner approved the approach (D-9) on condition that a compromised
-ordinary issuer-service process cannot obtain or use the platform login. _Implemented, Tested:_ the
-condition, for issuer-service, by a process split. _Outstanding:_ independent verification, and an owner
-decision on identity- and audit-service, which still hold both logins in one process.
+**Status (15 December 2026; updated 17 December).** The owner approved the approach (D-9) on condition
+that a compromised ordinary issuer-service process cannot obtain or use the platform login, and on
+16 December extended this to identity- and audit-service. _Implemented, Tested:_ the condition for all
+three, by process splits (commit `5f1b37e`): `issuer-platform-service`, `identity-platform-service` and
+`audit-platform-service` are the only holders of the platform logins. _Outstanding:_ independent
+verification.
 
 **Decision.**
 
@@ -983,14 +1042,19 @@ issuer-service also no longer receives a broker or cache credential.
 
 - **A fully compromised `issuer-platform-service`** can declare platform-wide scope for any reason
   catalogued in the `issuer` schema, and so read and change every issuer, its configuration and its
-  outbox. It cannot reach another service's schema, rewrite the access log or change the audit trail. It
-  also holds the shared broker credential, so it can publish events and read queues (ROADMAP entry
-  condition 4). Its exposure is small: one read-only route, one caller, no request body. Each use is
+  outbox. It cannot reach another service's schema, rewrite the access log or change the audit trail. Its
+  broker user may publish events, which consumers accept only in issuer-service's name (ADR-039,
+  slice A). Its exposure is small: one read-only route, one caller, no request body. Each use is
   recorded, but nothing alerts on the record.
-- **identity-service and audit-service are not split.** Each still holds both logins in the process that
-  also answers issuer requests (`/v1/tenants/:id/users`, `/v1/tenants/:id/audit`). A compromise of either
-  gives platform-wide access to its schema. Splitting identity-service is the larger task, because
-  resolving a principal, which every request needs, reads memberships across issuers.
+- **identity-platform-service resolves every principal.** Every service that checks a user calls it,
+  so it is on the path of every request: a single point of failure. A compromise of it gives
+  platform-wide access to the identity schema and the identity provider's administration role.
+  identity-service no longer caches principals, so a change of roles applies at once, at the cost of
+  one call per request. audit-service can no longer write the trail; its refusals go through
+  `audit.outbox`.
+- **The broker.** Each process has its own broker user (ADR-039, slice A). A compromised producer can
+  still publish events in its own name, and a compromised audit-platform-service can vouch for any
+  sender of the messages it sets aside.
 - **A compromised ordinary process can still declare any issuer's id** and reach that issuer's rows in
   its own schema. It must know the id. Closing this needs a context the service cannot mint (ADR-034).
 - **A user token captured by issuer-service** can be replayed against the routes that accept it only from

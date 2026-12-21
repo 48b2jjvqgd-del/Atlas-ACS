@@ -54,7 +54,7 @@ Requirement type, for each mitigation:
 | VK-1          | Gateway audit events can be lost                     | High                                           | Open; reproduced 13 Dec 2026 (loss path 1)                                                                                         | A   | I   | P   | Mandatory                      |
 | VK-2 (= F-03) | Gateway processing list stranded after a recreate    | Medium                                         | Open; reproduced 13 Dec 2026                                                                                                       | —   | I   | P   | Implementation-stage           |
 | VK-4          | Sign-out leaves a usable session on a write refusal  | Security defect; proposed Medium (owner, D-11) | False success corrected in working tree (14 Dec 2026); cross-instance and durability residuals still open (D-17, D-18); not closed | —   | I   | P   | Implementation-stage           |
-| F-02 (tables) | Tenant-isolation gaps outside F02-S1 to F02-S7       | Stage 1B entry condition 1                     | Open; implemented and tested (ADR-042, ADR-043); dead letters not isolated; not independently verified                             | A   | I   | P   | Mandatory                      |
+| F-02 (tables) | Tenant-isolation gaps outside F02-S1 to F02-S7       | Stage 1B entry condition 1                     | Open; implemented and tested (ADR-042, ADR-043, ADR-039 slice A); not independently verified                                       | A   | I   | P   | Mandatory                      |
 | VK-3          | Issue 8 premise about a Valkey process crash         | Part of VK-1 (High)                            | Corrected (analysis); feeds VK-1                                                                                                   | —   | —   | —   | —                              |
 | N27 (AUD-1)   | Non-interactive platform audit access                | Medium                                         | Open (partly resolved in issue 7)                                                                                                  | —   | I   | P   | Mandatory                      |
 | N28           | Gateway outbox architecture                          | Owner decision                                 | Open; options V and P below                                                                                                        | A   | I   | P   | Mandatory                      |
@@ -645,8 +645,9 @@ approval. It does not mean implemented, tested or closed.
   (ADR-041). The evidence below is the 13 December baseline.
 - **Owner decisions (15 December 2026).** D-9 _Approved with conditions_: issuer-service no longer holds
   the platform login. D-15: the minimum response time was _rejected_ and replaced by an asynchronous
-  workflow. _Outstanding:_ independent verification, approval of the revised D-15, a decision on
-  identity- and audit-service, and **dead letters, which have no tenant isolation and block closure**
+  workflow. On 16 December the owner extended D-9 to identity- and audit-service (split in `5f1b37e`)
+  and authorised ADR-039 slice A for dead letters (implemented in `5961b37`). _Outstanding:_
+  independent verification, approval of the revised D-15 and of slice A's deviations
   ([F02_DEAD_LETTER_CUSTODY.md](F02_DEAD_LETTER_CUSTODY.md)). See
   [F02_COMPLETION_REPORT.md](F02_COMPLETION_REPORT.md).
 - **Evidence.**
@@ -781,8 +782,8 @@ deletion ordering, conflicts); T-GW-04 (latency comparison).
 4. Check id and digest before and after; any mismatch is CONFLICT and stops the batch.
 5. A binding `audit.recovery.batch` event records old sequences, old hashes and both chain heads.
 
-Open concern: producer identity. The broker credential is shared today, so a recovered record's
-producer cannot be authenticated (related to the existing Stage 1B entry condition on per-service
+Open concern: producer identity. On main the broker credential is shared, so a recovered record's
+producer cannot be authenticated (the F-02 branch authenticates senders, ADR-039 slice A) (related to the existing Stage 1B entry condition on per-service
 broker credentials). Proposed test T-FR-23 (not written).
 
 ### Anchoring options (R-3n) — none selected
@@ -1098,6 +1099,9 @@ The full design and review trail is outside the repository, in `/workspaces/atla
 - 15 December 2026, owner decisions on F-02: D-9 approved with conditions, D-15 timing approach rejected.
   Privileged issuer work moved to `issuer-platform-service`; invitations made asynchronous; dead letters
   found to have no tenant isolation. The entry stays open.
+- 16–17 December 2026, owner instructions A to G: PR #35, #32, #33 and #34 merged; identity- and
+  audit-service split (`5f1b37e`); ADR-039 slice A built (`5961b37`) on RabbitMQ 4.4.1. The entry stays
+  open until independent verification.
 
 ## Next steps (exact, each awaiting the authorisation named)
 

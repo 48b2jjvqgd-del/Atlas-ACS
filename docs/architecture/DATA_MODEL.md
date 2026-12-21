@@ -21,6 +21,7 @@ owner's database role.
 | `identity`   | identity-service   | Portal users ↔ IdP subjects, roles, permissions, tenant memberships | Confidential |
 | `reporting`  | reporting-service  | Read-optimised projections built from events                        | Confidential |
 | `audit`      | audit-service      | Append-only audit records                                           | Confidential |
+| `ops`        | custody-service    | Dead letters in custody and their replays (ADR-039)                 | Confidential |
 
 `protocol`, `visa-adapter`, `mastercard-adapter` and `api-gateway` own no relational data.
 Valkey keys are namespaced by owner prefix (`atlas:<service>:`), enforced by the connector.

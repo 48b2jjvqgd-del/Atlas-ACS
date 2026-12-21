@@ -2,8 +2,57 @@
 
 Written for: the owner, who decides on closure, and the independent reviewer.
 
-**Date:** 16 December 2026. **Branch:** `security/f02-tenant-isolation`, local only. **Code:** `8a1a997`, then
+**Date:** 16 December 2026, updated 21 December. **Branch:** `security/f02-tenant-isolation`, pushed. **Code:** `8a1a997`, then
 `8a541c0`; later commits hold only documents and evidence.
+
+## Update, 21 December 2026
+
+This section replaces the recommendation, status, risks and closure steps below, which are kept as the record
+of 16 December. The branch is now pushed (draft pull request #37, not to be merged).
+
+**Recommendation: do not close F-02 yet.** Everything the owner authorised on 16 December is implemented and
+passes the author's tests and GitHub CI, but nobody independent has verified it, and several decisions are
+the owner's.
+
+| Part                                         | Implemented     | Tested (author, CI) | Independently verified | Approved                           |
+| -------------------------------------------- | --------------- | ------------------- | ---------------------- | ---------------------------------- |
+| Row-level security on all tenant data tables | Yes             | Yes                 | **No**                 | As part of ADR-042                 |
+| D-9 condition, issuer-service                | Yes             | Yes                 | **No**                 | Owner to confirm                   |
+| D-9 condition, identity- and audit-service   | Yes (`5f1b37e`) | Yes                 | **No**                 | Instructed 16 December; to confirm |
+| D-15, asynchronous invitations, with F-08    | Yes             | Yes                 | **No**                 | **No**: revised ADR-043 awaits you |
+| Dead letters, ADR-039 slice A (`5961b37`)    | Yes             | Yes                 | **No**                 | Authorised; 7 deviations await you |
+| Dead letters, ADR-039 slice B                | **No**          | —                   | —                      | Not authorised                     |
+
+**CI.** `9f074e4` (after merging #35, #32, #33, #34 and the vite fix) and `5f1b37e`: 6 of 6 jobs passed.
+`5961b37`: 5 of 6 passed; the full-stack job failed at startup because challenge-engine had lost its Valkey connection when the shared credentials were removed (a defect of `5961b37`, fixed with a guarding test in `23fae32`; its result is on pull request #37). Locally on `5961b37`: unit 403, integration 281 (24 of them custody),
+smoke 21, all passing; 9 of 10 weakening mutations of the custody controls detected, the tenth equivalent.
+
+**Outstanding risks.**
+
+| Risk                                                                                   | Handling                                        |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| One person can replay a dead letter (with permission, reason and audit)                | Slice B (two-person approval); not production   |
+| identity-platform-service is on the path of every request and holds IdP administration | Accept, or harden before production             |
+| A compromised platform process reaches its own schema platform-wide (recorded)         | Accepted by ADR-042; alerting before production |
+| The custody functions are owned by the migrator; the broker administrator still exists | ADR-039 deviations 1 and 3                      |
+| Dead letters are kept indefinitely                                                     | Slice B (retention D-2, D-3)                    |
+| A compromised service can declare any issuer it knows the id of                        | Tracked separately (ADR-034)                    |
+| main's dependency audit fails until #38 is merged                                      | Owner to authorise merging #38                  |
+| The repository is public: F-02 details, including residual risks, are visible          | Owner's decision                                |
+
+**Needed to close F-02.**
+
+| #   | Step                                                                                | Who                  |
+| --- | ----------------------------------------------------------------------------------- | -------------------- |
+| 1   | Approve or reject the revised ADR-043, and slice A's deviations (ADR-039 "Slice A") | Owner                |
+| 2   | Confirm the RabbitMQ 4.4.1 digest for gate AM-17                                    | Owner                |
+| 3   | Independent review of the branch ([F02_REVIEW_PACKAGE.md](F02_REVIEW_PACKAGE.md))   | Independent reviewer |
+| 4   | Fix what the review finds; final CI on the integrated commit                        | Developer            |
+| 5   | Authorise merging #38, then F-02; closure decision                                  | Owner                |
+
+Stage 1B has not been started.
+
+## Record of 16 December 2026
 
 ## Recommendation
 
