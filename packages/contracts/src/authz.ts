@@ -131,6 +131,16 @@ export const permissionCatalog = {
     scopes: platformOnly,
     category: 'Platform',
   },
+  'platform.dead-letters.read': {
+    description: 'View undeliverable messages held in custody (never their content)',
+    scopes: platformOnly,
+    category: 'Platform',
+  },
+  'platform.dead-letters.replay': {
+    description: 'Replay undeliverable messages of one issuer, with a reason',
+    scopes: platformOnly,
+    category: 'Platform',
+  },
   'platform.integrations.read': {
     description: 'View scheme integration configuration',
     scopes: platformOnly,

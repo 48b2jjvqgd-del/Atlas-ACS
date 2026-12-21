@@ -8,7 +8,7 @@ import { definition as identityService } from '@atlas/identity-service/service';
 import { createService } from '@atlas/service-kit';
 import { staticPrincipals, TEST_ISSUER, type createTestIssuer } from '@atlas/service-kit/testing';
 import type { TestDatabase } from './database.js';
-import { infrastructure } from './env.js';
+import { brokerUrlOf } from './env.js';
 
 type Tokens = Awaited<ReturnType<typeof createTestIssuer>>;
 
@@ -61,7 +61,7 @@ export async function startIdentity(options: {
     {
       ...env,
       PLATFORM_DATABASE_URL: url(db.platformRoleUrl('identity-service')),
-      RABBITMQ_URL: infrastructure.rabbitmqUrl,
+      RABBITMQ_URL: brokerUrlOf('identity-platform-service'),
     },
     { overrides: { ...overrides, tokens: tokens.tokenProvider('identity-platform-service') } },
   );

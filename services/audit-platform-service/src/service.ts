@@ -93,6 +93,7 @@ export const definition = defineService({
         logger,
         metrics: context.metrics,
         prefetch: 20,
+        provisioned: true,
         handler: async (event) => {
           const stored = await inPlatformScope(
             pool,

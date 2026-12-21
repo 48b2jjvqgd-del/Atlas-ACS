@@ -34,6 +34,7 @@ scrape_configs:
           - issuer-platform-service:4013
           - identity-platform-service:4014
           - audit-platform-service:4015
+          - custody-service:4016
         labels:
           mode: compose
 
@@ -55,6 +56,9 @@ scrape_configs:
           - host.docker.internal:4011
           - host.docker.internal:4012
           - host.docker.internal:4013
+          - host.docker.internal:4014
+          - host.docker.internal:4015
+          - host.docker.internal:4016
         labels:
           mode: host
 

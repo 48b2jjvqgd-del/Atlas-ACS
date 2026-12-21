@@ -1,8 +1,11 @@
 import type { Channel, MessagePropertyHeaders, XDeath } from 'amqplib';
+import { activityRecordedV1 } from '@atlas/contracts';
 import type { RabbitMqConnector } from './connectors/rabbitmq.js';
 import {
   ATTEMPT_HEADER,
+  DEFAULT_RETRY_DELAYS_MS,
   DEAD_LETTER_EXCHANGE,
+  DEAD_LETTER_REASON_HEADER,
   DEAD_LETTER_QUEUE_ARGUMENTS,
   DEAD_LETTERED_FROM_HEADER,
   EVENTS_EXCHANGE,
@@ -34,7 +37,9 @@ import {
  *                         the version-1 dead letters into <base>.v2.dlq and deletes <base>.dlq
  *   rollBackToLegacy      for a return to version-1 code: rebinds <base>, unbinds <base>.v2 and moves
  *                         every version-2 message into <base>
- *   replayDeadLetters     returns dead letters to <base>.v2 after a fix, keeping their failure history
+ *
+ * None of it replays dead letters. Those are held by custody-service and replayed only through it:
+ * one issuer at a time, by a named operator with a reason (ADR-039, MESSAGING.md).
  */
 export interface SubscriptionRef {
   service: string;
@@ -44,6 +49,16 @@ export interface SubscriptionRef {
   /** The event type the subscription is bound to. */
   routingKey: string;
 }
+
+/** Every production subscription (see the services' subscribe() calls). */
+export const productionSubscriptions: readonly SubscriptionRef[] = [
+  {
+    service: 'audit-service',
+    name: 'activity-recorded',
+    retries: DEFAULT_RETRY_DELAYS_MS.length,
+    routingKey: activityRecordedV1.type,
+  },
+];
 
 /** Failure history kept across replays (the broker restarts `x-death` when a message dies again). */
 export const DEATH_HISTORY_HEADER = 'x-atlas-death-history';
@@ -147,6 +162,9 @@ export async function moveMessages(
       // target is missing the copy is returned and the source message is left unacknowledged.
       await sendToQueueConfirmed(channel, to, message.content, {
         ...message.properties,
+        // The broker accepts only this connection's own user-id, so the sender is no longer vouched
+        // for: a moved message is processed only by a consumer that does not check (version 1).
+        userId: undefined,
         headers: { ...message.properties.headers, ...headers },
       });
       channel.ack(message);
@@ -344,56 +362,16 @@ export async function rollBackToLegacy(
   }
 }
 
-export interface ReplayResult {
-  replayed: number;
-  /** Dead letters left in place (not selected). */
-  skipped: number;
-}
-
 /**
- * Returns dead letters to the subscription's main queue after the cause has been fixed. Every
- * property is kept (event id, correlation id, type, trace context). The broker's death headers are
- * moved into DEATH_HISTORY_HEADER (a JSON list, one entry per replay: when, why, from which queue,
- * at which attempt, the full x-death summary), because RabbitMQ starts a new x-death history when a
- * replayed message dies again. The attempt counter is reset (a full set of retries) and
- * REPLAY_COUNT_HEADER incremented. A replayed event is an ordinary delivery: the idempotent consumer
- * ignores one it has already applied, and one that fails again goes through the retries and back
- * into the dead-letter queue, still recoverable, with its history.
- * `messageIds` limits the replay to those events; the others stay in the dead-letter queue.
+ * Headers of a dead letter that custody-service returns to the main queue (ADR-039). The broker's
+ * death headers are moved into DEATH_HISTORY_HEADER (a JSON list, one entry per replay: when, why,
+ * from which queue, at which attempt, the x-death summary), because RabbitMQ starts a new x-death
+ * history when a replayed message dies again. The attempt counter is reset (a full set of retries)
+ * and REPLAY_COUNT_HEADER incremented. A replayed event is an ordinary delivery: the idempotent
+ * consumer ignores one it has already applied, and one that fails again goes through the retries
+ * and back into the dead-letter queue, and so into custody, with its history.
  */
-export async function replayDeadLetters(
-  connector: RabbitMqConnector,
-  ref: SubscriptionRef,
-  options: { messageIds?: readonly string[]; limit?: number } = {},
-): Promise<ReplayResult> {
-  const topology = subscriptionTopology(ref.service, ref.name, ref.retries);
-  const wanted = options.messageIds ? new Set(options.messageIds) : undefined;
-  const limit = options.limit ?? Number.POSITIVE_INFINITY;
-  const channel = await connector.createConfirmChannel();
-  let replayed = 0;
-  let skipped = 0;
-  try {
-    while (replayed < limit) {
-      const message = await channel.get(topology.deadLetterQueue, { noAck: false });
-      if (!message) break;
-      if (wanted && !wanted.has(String(message.properties.messageId))) {
-        skipped += 1; // left unacknowledged: returned when the channel closes (no delivery limit)
-        continue;
-      }
-      await sendToQueueConfirmed(channel, topology.queue, message.content, {
-        ...message.properties,
-        headers: replayHeaders(message.properties.headers ?? {}),
-      });
-      channel.ack(message);
-      replayed += 1;
-    }
-  } finally {
-    await channel.close().catch(() => undefined);
-  }
-  return { replayed, skipped };
-}
-
-function replayHeaders(headers: MessagePropertyHeaders): MessagePropertyHeaders {
+export function replayHeaders(headers: MessagePropertyHeaders): MessagePropertyHeaders {
   const previous = (() => {
     try {
       const parsed: unknown = JSON.parse(String(headers[DEATH_HISTORY_HEADER] ?? '[]'));
@@ -405,7 +383,11 @@ function replayHeaders(headers: MessagePropertyHeaders): MessagePropertyHeaders 
   const deaths: XDeath[] = Array.isArray(headers['x-death']) ? headers['x-death'] : [];
   const entry = {
     replayedAt: new Date().toISOString(),
-    reason: headers['x-last-death-reason'] ?? headers['x-first-death-reason'] ?? null,
+    reason:
+      headers[DEAD_LETTER_REASON_HEADER] ??
+      headers['x-last-death-reason'] ??
+      headers['x-first-death-reason'] ??
+      null,
     queue: headers['x-last-death-queue'] ?? null,
     deadLetteredFrom: headers[DEAD_LETTERED_FROM_HEADER] ?? null,
     attempt: headers[ATTEMPT_HEADER] ?? null,
@@ -417,7 +399,10 @@ function replayHeaders(headers: MessagePropertyHeaders): MessagePropertyHeaders 
   };
   const kept = Object.fromEntries(
     Object.entries(headers).filter(
-      ([key]) => !BROKER_DEATH_HEADERS.includes(key) && key !== DEAD_LETTERED_FROM_HEADER,
+      ([key]) =>
+        ![...BROKER_DEATH_HEADERS, DEAD_LETTERED_FROM_HEADER, DEAD_LETTER_REASON_HEADER].includes(
+          key,
+        ),
     ),
   );
   return {

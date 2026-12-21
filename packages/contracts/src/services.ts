@@ -125,6 +125,13 @@ export const serviceCatalog = {
     summary: 'Writes the audit trail from platform events; platform-wide audit queries.',
     dataStores: { postgresSchema: null, postgresPlatformScope: false, valkeyPrefix: null },
   },
+  // Answers no issuer request, so it holds both of its own logins (ADR-039).
+  'custody-service': {
+    port: 4016,
+    domain: 'platform',
+    summary: 'Custody of dead letters: one issuer at a time, replay by a named operator only.',
+    dataStores: { postgresSchema: 'ops', postgresPlatformScope: true, valkeyPrefix: null },
+  },
 } as const;
 
 export type ServiceName = keyof typeof serviceCatalog;
@@ -137,8 +144,9 @@ export type ServiceName = keyof typeof serviceCatalog;
  * obtain a token for the issuer and audit ones; identity-platform-service resolves principals, so
  * every service that checks a user may call that route of it, and only the gateway the others.
  *
- * Every service that declares platform-wide scope now has one (owner instruction, 16 December
- * 2026): no process that answers issuer requests holds a platform login.
+ * Every service that answers issuer requests and needs platform-wide scope has one (owner
+ * instruction, 16 December 2026), so no process that answers them holds a platform login.
+ * custody-service serves platform staff only and is itself such a dedicated process.
  */
 export const platformProcesses = {
   'issuer-platform-service': 'issuer-service',

@@ -55,7 +55,7 @@ import { ValkeyOutbox } from './valkey-outbox.js';
  *  - Rate-limits per client with shared counters in Valkey.
  *  - Records sign-in, sign-out, session expiry and denied requests in the audit trail.
  */
-const SESSION_PATHS = /^\/v1\/(tenants|identity|audit)(\/|$)/;
+const SESSION_PATHS = /^\/v1\/(tenants|identity|audit|dead-letters)(\/|$)/;
 
 const policies = {
   session: { max: 120, timeWindow: 60_000 },
@@ -74,6 +74,7 @@ const sensitiveRoutes: { method: 'POST' | 'PUT'; url: string }[] = [
   { method: 'PUT', url: '/v1/identity/platform-users/:userId/roles' },
   { method: 'POST', url: '/v1/identity/roles' },
   { method: 'PUT', url: '/v1/identity/roles/:roleKey' },
+  { method: 'POST', url: '/v1/dead-letters/replays' },
 ];
 
 declare module 'fastify' {
@@ -152,7 +153,11 @@ export const definition = defineService({
           buildEnvelope(
             activityRecordedV1,
             { ...entry, occurredAt: new Date().toISOString() },
-            { service: 'api-gateway', correlationId: request.correlationId },
+            {
+              service: 'api-gateway',
+              correlationId: request.correlationId,
+              ...(entry.tenantId ? { tenantId: entry.tenantId } : {}),
+            },
           ),
         );
       } catch (error) {
@@ -895,7 +900,14 @@ export const definition = defineService({
       return reply.send(await upstream.text());
     };
 
-    const proxied = ['/v1/tenants', '/v1/tenants/*', '/v1/identity/*', '/v1/audit/*'];
+    const proxied = [
+      '/v1/tenants',
+      '/v1/tenants/*',
+      '/v1/identity/*',
+      '/v1/audit/*',
+      '/v1/dead-letters',
+      '/v1/dead-letters/*',
+    ];
     for (const url of proxied) {
       app.route({ method: ['GET'], url, config: { rateLimit: policies.read }, handler: forward });
       app.route({

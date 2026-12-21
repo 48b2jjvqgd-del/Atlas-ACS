@@ -38,6 +38,8 @@ const routes: readonly Route[] = [
   },
   { pattern: /^\/v1\/identity\//, service: 'identity-service' },
 
+  { pattern: /^\/v1\/dead-letters(\/|$)/, service: 'custody-service' },
+
   { pattern: /^\/v1\/audit\/events$/, service: 'audit-platform-service' },
   {
     pattern: /^\/v1\/audit\/events\//,

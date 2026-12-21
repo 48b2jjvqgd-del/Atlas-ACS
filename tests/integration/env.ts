@@ -24,8 +24,14 @@ export const infrastructure = {
     ? required('DATABASE_ADMIN_URL')
     : required('DATABASE_URL'),
   valkeyUrl: required('VALKEY_URL'),
+  /** The broker administrator. */
   rabbitmqUrl: required('RABBITMQ_URL'),
 };
+
+/** The broker URL of one service's own user (ADR-039). */
+export function brokerUrlOf(service: string): string {
+  return required(`${service.replaceAll('-', '_').toUpperCase()}_RABBITMQ_URL`);
+}
 
 export function withCredentials(url: string, password: string): string {
   const parsed = new URL(url);

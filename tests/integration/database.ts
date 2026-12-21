@@ -45,6 +45,7 @@ export const testReason: Record<string, PlatformDeclaration['reason']> = {
   issuer: 'outbox.relay',
   identity: 'outbox.relay',
   audit: 'audit.append',
+  ops: 'outbox.relay',
 };
 
 /** A platform-wide declaration for test set-up and inspection in `schema`. */

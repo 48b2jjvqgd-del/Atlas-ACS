@@ -60,8 +60,8 @@ export async function appendRecord(
   event: EventEnvelope<ActivityRecorded>,
 ): Promise<boolean> {
   const data = event.data;
-  // Only registered producers may write the audit trail. (The broker account is shared in Stage 1A,
-  // so this does not authenticate the producer — see SECURITY_MODEL.md, "Known limitations".)
+  // Only registered producers may write the audit trail. The consumer has already checked that the
+  // broker vouches for the sender (`provisioned` in messaging.ts, ADR-039).
   const sourceService = serviceFromSource(event.source);
   if (!(activityRecordedV1.producers as readonly string[]).includes(sourceService)) {
     throw new Error(`audit event from an unregistered producer: ${sourceService.slice(0, 64)}`);

@@ -760,7 +760,7 @@ describe('row-level security cannot be bypassed by the application roles', () =>
 
   it('refuses role switching, session authorisation and turning row security off', async () => {
     const logins = allLogins();
-    expect(logins.length).toBe(12);
+    expect(logins.length).toBe(14);
     for (const { role, url } of logins) {
       await withClient(url, async (client) => {
         // Includes every platform login: an ordinary login cannot become its own platform login.
@@ -928,6 +928,9 @@ const dataTables: Record<string, Isolation> = {
   'identity.permission': 'reference',
   'audit.audit_record': 'tenant',
   'audit.outbox': 'outbox',
+  'ops.dead_letter': 'tenant',
+  'ops.dead_letter_replay': 'tenant',
+  'ops.outbox': 'outbox',
 };
 const foundationTables: Record<string, Isolation> = {
   tenant_context: 'context',
@@ -944,6 +947,7 @@ const foundationSchemas = [
   'fraud',
   'identity',
   'issuer',
+  'ops',
   'reporting',
 ];
 const catalogue: Record<string, Isolation> = {
@@ -1057,6 +1061,7 @@ describe('isolation catalogue', () => {
     // user_directory_lookup returns one id for one exact email and needs a declared context;
     // the two issuer_administrator_* trigger functions count an issuer's administrators at commit and
     // cannot be called directly (F-08);
+    // the ops dead-letter functions are bound by forced RLS although they run as the owner (ADR-039);
     // append_platform_denial appends one tenantless access-denied event of its own service.
     const reviewed = [
       'begin_platform_context',
@@ -1088,6 +1093,11 @@ describe('isolation catalogue', () => {
         'issuer.append_platform_denial',
         'identity.append_platform_denial',
         'audit.append_platform_denial',
+        'ops.dead_letter_summary',
+        'ops.finish_dead_letter_replay',
+        'ops.ingest_dead_letter',
+        'ops.list_dead_letters',
+        'ops.request_dead_letter_replay',
       ].sort(),
     );
     for (const fn of definers.rows) {
@@ -1380,6 +1390,13 @@ describe('platform-wide scope is a separate, catalogued, audited capability (D-9
       audit: [
         ['audit.append', true],
         ['audit.platform-read', false],
+        ['denial.platform-chain', true],
+        ['outbox.relay', true],
+      ],
+      ops: [
+        ['dead-letter.ingest', true],
+        ['dead-letter.platform-read', false],
+        ['dead-letter.platform-replay', false],
         ['denial.platform-chain', true],
         ['outbox.relay', true],
       ],

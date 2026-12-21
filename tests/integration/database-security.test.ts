@@ -271,7 +271,7 @@ describe('row-level security: tenant context held by the database (Finding 1)', 
       { service, schema, url: db.roleUrl(service) },
       ...(platformRole ? [{ service, schema, url: db.platformRoleUrl(service) }] : []),
     ]);
-    expect(logins.length).toBe(12);
+    expect(logins.length).toBe(14);
     for (const { service, schema, url } of logins) {
       await withClient(url, async (client) => {
         for (const statement of [

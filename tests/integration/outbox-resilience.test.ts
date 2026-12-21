@@ -60,6 +60,9 @@ function switchableConnector(): RabbitMqConnector & { restore(): void } {
   );
   let current = down;
   return {
+    get username() {
+      return current.username;
+    },
     connection: () => current.connection(),
     createConfirmChannel: () => current.createConfirmChannel(),
     check: () => current.check(),

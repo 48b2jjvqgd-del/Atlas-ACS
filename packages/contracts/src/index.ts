@@ -9,6 +9,7 @@ export * from './http/v1/platform.js';
 export * from './http/v1/issuer.js';
 export * from './http/v1/identity.js';
 export * from './http/v1/audit.js';
+export * from './http/v1/dead-letters.js';
 export * from './http/v1/session.js';
 export * from './events/envelope.js';
 export * from './events/v1/issuer.js';

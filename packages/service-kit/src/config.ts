@@ -44,7 +44,8 @@ export interface SecurityRequirements {
 /**
  * A service-specific connection URL, e.g. ISSUER_SERVICE_DATABASE_URL, takes precedence over
  * DATABASE_URL. This lets one .env serve every service on a developer machine while each service
- * still connects with its own least-privilege database role.
+ * still connects with its own least-privilege database role. RABBITMQ_URL works the same way, for
+ * its own broker user (ADR-039).
  */
 export function serviceEnvironmentPrefix(service: ServiceName): string {
   return service.replaceAll('-', '_').toUpperCase();
@@ -142,7 +143,12 @@ export function loadServiceConfig<TShape extends z.ZodRawShape>(
     ),
   );
   const prefix = serviceEnvironmentPrefix(service);
-  for (const key of ['DATABASE_URL', 'PLATFORM_DATABASE_URL', 'SERVICE_CLIENT_SECRET'] as const) {
+  for (const key of [
+    'DATABASE_URL',
+    'PLATFORM_DATABASE_URL',
+    'RABBITMQ_URL',
+    'SERVICE_CLIENT_SECRET',
+  ] as const) {
     for (const suffix of ['', '_FILE']) {
       const specific = cleaned[`${prefix}_${key}${suffix}`];
       if (specific !== undefined) {

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
+  isServiceName,
   parseEvent,
+  platformProcessOwner,
   type EventContract,
   type EventEnvelope,
   type ServiceName,
@@ -54,6 +56,18 @@ import type { RabbitMqConnector } from './connectors/rabbitmq.js';
  *     and the connector reconnects on demand.
  *   - W3C trace context travels in message headers, so a trace continues into consumers.
  *
+ * Who may do what (ADR-039, slice A). Each process has its own broker user, with rights to exactly
+ * the exchanges and queues it uses (infrastructure/docker/rabbitmq/service-users.txt). None may
+ * create, change or delete topology: it is provisioned from definitions.json, and a service only
+ * checks that it exists. Only custody-service may read a dead-letter queue.
+ *
+ *   <service>.<name>.transfer    direct exchange on which a consumer schedules its own retries and
+ *                                sets messages aside; bound to its delay and dead-letter queues
+ *   <service>.<name>.replay      direct exchange on which custody-service returns dead letters
+ *
+ * Publishers state their broker user in `user-id`, which the broker checks against the connection,
+ * so a consumer knows who sent a message and not only who it claims to be from.
+ *
  * Messaging is for notifications and eventual consistency (audit, reporting, projections).
  * It is NOT used inside the synchronous EMV 3DS AReq/ARes or CReq/CRes path.
  */
@@ -64,6 +78,9 @@ export const ATTEMPT_HEADER = 'x-atlas-attempt';
 export const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [1_000, 5_000, 30_000, 120_000];
 /** Set on a message the consumer moved to the dead-letter queue itself (from a version-1 queue). */
 export const DEAD_LETTERED_FROM_HEADER = 'x-atlas-dead-lettered-from';
+/** Why a consumer set a message aside; the broker's own reason is in x-last-death-reason. */
+export const DEAD_LETTER_REASON_HEADER = 'x-atlas-dead-letter-reason';
+export type DeadLetterReason = 'invalid-event' | 'unverified-sender' | 'handler-failed';
 /** Interrupted deliveries (returned unacknowledged) before the broker dead-letters a message. */
 export const DELIVERY_LIMIT = 20;
 export const QUEUE_TOPOLOGY_VERSION = 2;
@@ -87,6 +104,9 @@ export interface SubscriptionTopology {
   queue: string;
   retryQueues: readonly string[];
   deadLetterQueue: string;
+  /** Exchanges used when the topology is provisioned (ADR-039). */
+  transferExchange: string;
+  replayExchange: string;
   legacy: { queue: string; deadLetterQueue: string; retryQueue(retry: number): string };
 }
 
@@ -102,6 +122,8 @@ export function subscriptionTopology(
     queue,
     retryQueues: Array.from({ length: retries }, (_, index) => `${queue}.retry.${index + 1}`),
     deadLetterQueue: `${queue}.dlq`,
+    transferExchange: `${base}.transfer`,
+    replayExchange: `${base}.replay`,
     legacy: {
       queue: base,
       deadLetterQueue: `${base}.dlq`,
@@ -146,6 +168,72 @@ export function retryQueueArguments(
 export async function assertEventTopology(channel: ConfirmChannel): Promise<void> {
   await channel.assertExchange(EVENTS_EXCHANGE, 'topic', { durable: true });
   await channel.assertExchange(DEAD_LETTER_EXCHANGE, 'topic', { durable: true });
+}
+
+/**
+ * For publishers: the exchange is provisioned, so it is normally only checked. Where it is missing
+ * (a bare test broker) it is declared, which a service's own broker user is not allowed to do.
+ */
+async function ensureEventTopology(connector: RabbitMqConnector): Promise<void> {
+  const probe = await connector.createConfirmChannel();
+  probe.on('error', () => undefined);
+  try {
+    await probe.checkExchange(EVENTS_EXCHANGE);
+    await probe.close().catch(() => undefined);
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+    const channel = await connector.createConfirmChannel();
+    try {
+      await assertEventTopology(channel);
+    } finally {
+      await channel.close().catch(() => undefined);
+    }
+  }
+}
+
+const isNotFound = (error: unknown) => /NOT[_-]FOUND|404/.test((error as Error).message);
+
+// ---------------------------------------------------------------- who sent it
+
+/**
+ * On a message a trusted relay published again: the broker user of its original sender, or empty when
+ * that is not known. A relay always sets it, so its absence means the relay is itself the sender.
+ */
+export const PRODUCER_HEADER = 'x-atlas-producer';
+
+/** Broker user of a service, e.g. atlas_identity_platform_service. */
+export function brokerUser(service: ServiceName): string {
+  return `atlas_${service.replaceAll('-', '_')}`;
+}
+
+/**
+ * The broker user that first published a message, as far as the broker vouches for it, or
+ * undefined. `user-id` is checked by the broker at publish time. A message published again by its
+ * consumer or by custody-service carries their `user-id`; those two, and nobody else, are believed
+ * about the original sender. They also send events of their own, which carry no PRODUCER_HEADER.
+ */
+export function authenticatedProducer(
+  message: Pick<Message, 'properties'>,
+  relays: readonly string[],
+): string | undefined {
+  const user = message.properties.userId as unknown;
+  if (typeof user !== 'string' || user === '') return undefined;
+  if (!relays.includes(user)) return user;
+  const original: unknown = message.properties.headers?.[PRODUCER_HEADER];
+  if (original === undefined) return user;
+  return typeof original === 'string' && original !== '' ? original : undefined;
+}
+
+/**
+ * Whether the sender may speak for the service an event names as its source: the service itself, or
+ * the privileged process that relays that service's outbox.
+ */
+export function producerMatchesSource(user: string | undefined, source: unknown): boolean {
+  if (!user || typeof source !== 'string') return false;
+  const service = user.replace(/^atlas_/, '').replaceAll('_', '-');
+  if (!user.startsWith('atlas_') || !isServiceName(service)) return false;
+  const speaksFor = platformProcessOwner(service) ?? service;
+  return source === `urn:atlas:service:${speaksFor}`;
 }
 
 export interface PublishOptions {
@@ -218,6 +306,8 @@ export class EventPublisher {
           type: envelope.type,
           appId: this.service,
           timestamp: Math.floor(Date.now() / 1000),
+          // The broker refuses a message whose user-id is not the connection's user.
+          userId: this.connector.username,
           headers: { ...traceHeaders },
         });
         await channel.waitForConfirms();
@@ -235,16 +325,15 @@ export class EventPublisher {
   }
 
   private channel(): Promise<ConfirmChannel> {
-    this.#channel ??= this.connector
-      .createConfirmChannel()
-      .then(async (channel) => {
+    this.#channel ??= ensureEventTopology(this.connector)
+      .then(() => this.connector.createConfirmChannel())
+      .then((channel) => {
         channel.on('close', () => {
           this.#channel = undefined;
         });
         channel.on('error', () => {
           this.#channel = undefined;
         });
-        await assertEventTopology(channel);
         return channel;
       })
       .catch((error: unknown) => {
@@ -266,6 +355,13 @@ export interface SubscriptionOptions<T extends z.ZodType> {
   /** Delay before each retry attempt; its length is the number of retries. */
   retryDelaysMs?: readonly number[];
   metrics?: ServiceMetrics;
+  /**
+   * How production consumers run (ADR-039): the topology must exist already, retries and dead
+   * letters go through the subscription's own transfer exchange, and a message is processed only
+   * if the broker vouches that its sender may speak for the event's source. Without it the consumer
+   * declares its own topology and takes any sender, which needs a broker administrator: tests only.
+   */
+  provisioned?: boolean;
   handler: (event: EventEnvelope<z.infer<T>>) => Promise<void>;
 }
 
@@ -368,9 +464,21 @@ export async function subscribe<T extends z.ZodType>(
   const setup = async () => {
     const next = await options.connector.createConfirmChannel();
     try {
-      await assertConsumerTopology(next, topology, options.contract.type, retryDelays);
-      // Only after the version-2 queue is bound: a version-1 queue is unbound, then drained.
-      const legacy = await adoptLegacyQueue(options.connector, topology, options.contract.type);
+      if (options.provisioned) {
+        // Missing topology is a deployment fault: fail, stay not-ready and try again.
+        // The delay and dead-letter queues cannot be checked without a right to them; a message sent
+        // to a missing one is returned (`mandatory`), not lost.
+        await next.checkQueue(queue);
+        await next.checkExchange(topology.transferExchange);
+      } else {
+        await assertConsumerTopology(next, topology, options.contract.type, retryDelays);
+      }
+      // Only after the version-2 queue is bound: a version-1 queue is unbound, then drained. Not in
+      // a provisioned topology: version 1 must be drained first (MESSAGING.md), because its messages
+      // do not say who sent them and the consumer's user has no right to its queues.
+      const legacy = options.provisioned
+        ? undefined
+        : await adoptLegacyQueue(options.connector, topology, options.contract.type);
       await next.prefetch(options.prefetch ?? 10);
       next.on('error', () => undefined); // reported through 'close'
       next.on('close', () => {
@@ -509,7 +617,7 @@ async function legacyQueueState(
     await probe.close().catch(() => undefined);
     return { messages: messageCount };
   } catch (error) {
-    if (/NOT[_-]FOUND|404/.test((error as Error).message)) return undefined;
+    if (isNotFound(error)) return undefined;
     throw error;
   }
 }
@@ -533,6 +641,7 @@ async function handleMessage<T extends z.ZodType>(
   const count = (outcome: string) =>
     options.metrics?.messagesConsumed.inc({ event_type: options.contract.type, outcome });
 
+  const aside = new SetAside(channel, message, source, topology, options);
   let event: EventEnvelope<z.infer<T>>;
   try {
     event = parseEvent(options.contract, JSON.parse(message.content.toString('utf8')));
@@ -540,7 +649,16 @@ async function handleMessage<T extends z.ZodType>(
     // Never log the payload: it failed validation, so its content is unknown and untrusted.
     options.logger.warn(context, 'event rejected: contract validation failed; dead-lettered');
     count('dead-lettered');
-    await deadLetter(channel, message, source, topology);
+    await aside.deadLetter('invalid-event');
+    return;
+  }
+  if (options.provisioned && !producerMatchesSource(aside.producer, event.source)) {
+    options.logger.error(
+      { ...context, source: event.source, sender: aside.producer ?? null },
+      'event rejected: its sender may not speak for its source; dead-lettered',
+    );
+    count('dead-lettered');
+    await aside.deadLetter('unverified-sender');
     return;
   }
 
@@ -562,10 +680,7 @@ async function handleMessage<T extends z.ZodType>(
     if (attempt <= retryDelays.length) {
       try {
         // Always into the version-2 delay queues, also for a message drained from version 1.
-        await sendToQueueConfirmed(channel, topology.retryQueues[attempt - 1]!, message.content, {
-          ...message.properties,
-          headers: { ...message.properties.headers, [ATTEMPT_HEADER]: attempt + 1 },
-        });
+        await aside.send(topology.retryQueues[attempt - 1]!, { [ATTEMPT_HEADER]: attempt + 1 });
         safely(() => channel.ack(message));
         count('retried');
         options.logger.warn(
@@ -579,36 +694,77 @@ async function handleMessage<T extends z.ZodType>(
     }
     options.logger.error({ ...context, error }, 'event handler failed; dead-lettered');
     count('dead-lettered');
-    await deadLetter(channel, message, source, topology);
+    await aside.deadLetter('handler-failed');
   }
 }
 
 /**
- * Moves a message to the dead-letter queue. From the version-2 queue the broker does it (reject;
- * at-least-once dead-lettering). A version-1 queue dead-letters at most once, so for a drained
- * message the consumer copies it to the dead-letter queue with a publisher confirm and only then
- * acknowledges it.
+ * Publishes a message a consumer holds to one of its own delay queues or its dead-letter queue.
+ *
+ * In a provisioned topology it goes through the subscription's transfer exchange, under the
+ * consumer's own `user-id`, with the authenticated original sender in PRODUCER_HEADER, empty if there
+ * is none. Any such header the message arrived with is replaced, so a sender cannot vouch for itself.
  */
-async function deadLetter(
-  channel: ConfirmChannel,
-  message: ConsumeMessage,
-  source: string,
-  topology: SubscriptionTopology,
-): Promise<void> {
-  if (source !== topology.queue) {
-    try {
-      await sendToQueueConfirmed(channel, topology.deadLetterQueue, message.content, {
-        ...message.properties,
-        headers: { ...message.properties.headers, [DEAD_LETTERED_FROM_HEADER]: source },
-      });
-      safely(() => channel.ack(message));
-      return;
-    } catch {
-      // Channel closed: not acknowledged, so the broker redelivers it (the reject below is a
-      // no-op). Copy refused or unroutable: fall back to the version-1 queue's dead-lettering.
-    }
+class SetAside<T extends z.ZodType> {
+  /** The authenticated original sender, when there is one. */
+  readonly producer: string | undefined;
+
+  constructor(
+    private readonly channel: ConfirmChannel,
+    private readonly message: ConsumeMessage,
+    private readonly source: string,
+    private readonly topology: SubscriptionTopology,
+    private readonly options: SubscriptionOptions<T>,
+  ) {
+    this.producer = authenticatedProducer(message, [
+      options.connector.username,
+      brokerUser('custody-service'),
+    ]);
   }
-  safely(() => channel.nack(message, false, false));
+
+  async send(queue: string, headers: Record<string, unknown>): Promise<void> {
+    const { [PRODUCER_HEADER]: _stated, ...kept } = this.message.properties.headers ?? {};
+    const provisioned = this.options.provisioned === true;
+    await publishConfirmed(
+      this.channel,
+      provisioned ? this.topology.transferExchange : '',
+      queue,
+      this.message.content,
+      {
+        ...this.message.properties,
+        userId: this.options.connector.username,
+        headers: {
+          ...kept,
+          ...headers,
+          [PRODUCER_HEADER]: this.producer ?? '',
+        },
+      },
+    );
+  }
+
+  /**
+   * Moves the message to the dead-letter queue. A version-1 queue dead-letters at most once, so a
+   * drained message is copied with a publisher confirm and only then acknowledged. So is every
+   * message in a provisioned topology, because the copy records who sent it. Otherwise the broker
+   * does it (reject; at-least-once dead-lettering), as it also does if the copy fails.
+   */
+  async deadLetter(reason: DeadLetterReason): Promise<void> {
+    const legacy = this.source !== this.topology.queue;
+    if (legacy || this.options.provisioned) {
+      try {
+        await this.send(this.topology.deadLetterQueue, {
+          [DEAD_LETTER_REASON_HEADER]: reason,
+          ...(legacy ? { [DEAD_LETTERED_FROM_HEADER]: this.source } : {}),
+        });
+        safely(() => this.channel.ack(this.message));
+        return;
+      } catch {
+        // Channel closed: not acknowledged, so the broker redelivers it (the reject below is a
+        // no-op). Copy refused or unroutable: fall back to the queue's own dead-lettering.
+      }
+    }
+    safely(() => this.channel.nack(this.message, false, false));
+  }
 }
 
 export class UnroutableMessageError extends Error {
@@ -635,6 +791,17 @@ export async function sendToQueueConfirmed(
   content: Buffer,
   properties: Options.Publish,
 ): Promise<void> {
+  await publishConfirmed(channel, '', queue, content, properties);
+}
+
+/** The same through a direct exchange whose binding keys are queue names. */
+export async function publishConfirmed(
+  channel: ConfirmChannel,
+  exchange: string,
+  queue: string,
+  content: Buffer,
+  properties: Options.Publish,
+): Promise<void> {
   let returned = returnedMessages.get(channel);
   if (!returned) {
     const set = new Set<string>();
@@ -645,7 +812,7 @@ export async function sendToQueueConfirmed(
     );
   }
   const key = returnKey(queue, properties.messageId);
-  channel.sendToQueue(queue, content, { ...properties, persistent: true, mandatory: true });
+  channel.publish(exchange, queue, content, { ...properties, persistent: true, mandatory: true });
   await channel.waitForConfirms();
   if (returned.delete(key)) throw new UnroutableMessageError(queue);
 }

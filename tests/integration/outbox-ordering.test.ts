@@ -93,6 +93,9 @@ function switchableConnector(name: string): RabbitMqConnector & { restore(): voi
   cleanup.push(() => down.close());
   let current = down;
   return {
+    get username() {
+      return current.username;
+    },
     connection: () => current.connection(),
     createConfirmChannel: () => current.createConfirmChannel(),
     check: () => current.check(),

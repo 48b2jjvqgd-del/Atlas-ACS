@@ -18,12 +18,12 @@ import {
   EventPublisher,
   inPlatformScope,
   OutboxRelay,
-  replayDeadLetters,
   subscribe,
   type Subscription,
 } from '@atlas/service-kit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDatabase, platformFor, type TestDatabase } from './database.js';
+import { replayAsAdministrator } from './dead-letters.js';
 import { infrastructure } from './env.js';
 
 /**
@@ -414,8 +414,8 @@ describe.skipIf(!enabled)('RabbitMQ restart mid-flow (real broker container rest
       expect(deliveries.get(id) ?? 0).toBeLessThanOrEqual(4 + 2 * PREFETCH);
     }
     poisonFixed = true;
-    // Replayed with the operator tool: event id kept, failure history moved into a header.
-    const replayed = await replayDeadLetters(consumerConnector, {
+    // Replayed: event id kept, failure history moved into a header.
+    const replayed = await replayAsAdministrator(consumerConnector, {
       service: 'audit-service',
       name: `it-broker-restart-${tag}`,
       retries: 3,

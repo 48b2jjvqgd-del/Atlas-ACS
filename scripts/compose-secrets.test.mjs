@@ -27,6 +27,7 @@ describe('credentials given to containers', () => {
       .map(([name]) => name);
     expect(holders.sort()).toEqual([
       'audit-platform-service',
+      'custody-service',
       'identity-platform-service',
       'issuer-platform-service',
       'migrate',
@@ -41,9 +42,7 @@ describe('credentials given to containers', () => {
       expect([...text.matchAll(/DB_PASSWORD_[A-Z_]+/g)].map((m) => m[0])).toEqual([
         `DB_PASSWORD_${domain.toUpperCase()}_SERVICE`,
       ]);
-      // Both would otherwise come from the settings every service shares.
-      expect(text).toMatch(/RABBITMQ_URL: ''/);
-      expect(text).toMatch(/VALKEY_URL: ''/);
+      expect(text).not.toMatch(/RABBITMQ|VALKEY/);
     },
   );
 
@@ -54,10 +53,71 @@ describe('credentials given to containers', () => {
       expect([...text.matchAll(/DB_PASSWORD_[A-Z_]+/g)].map((m) => m[0])).toEqual([
         `DB_PASSWORD_${domain.toUpperCase()}_SERVICE_PLATFORM`,
       ]);
-      expect(text).toMatch(/VALKEY_URL: ''/);
+      expect(text).not.toMatch(/VALKEY/);
       expect(text).not.toMatch(/^\s+DATABASE_URL:/m);
     },
   );
+
+  it('shares no credential between services', () => {
+    const shared = compose.slice(
+      compose.indexOf('\nx-service-env:'),
+      compose.indexOf('\nservices:'),
+    );
+    expect(shared).not.toMatch(/PASSWORD|SECRET|RABBITMQ_URL|VALKEY_URL|DATABASE_URL/);
+  });
+
+  // ---------------------------------------------------------------- broker users (ADR-039)
+  const rabbitmq = (file) =>
+    readFileSync(
+      join(import.meta.dirname, '..', 'infrastructure', 'docker', 'rabbitmq', file),
+      'utf8',
+    );
+  const users = rabbitmq('service-users.txt')
+    .split('\n')
+    .filter((line) => line && !line.startsWith('#'))
+    .map((line) => {
+      const [service, configure, write, read] = line.split(';');
+      return { service, configure, write: new RegExp(write), read: new RegExp(read) };
+    });
+  const names = (kind) => JSON.parse(rabbitmq('definitions.json'))[kind].map((x) => x.name);
+
+  it('gives each service its own broker user, and the administrator to none', () => {
+    for (const [name, text] of Object.entries(services)) {
+      if (['rabbitmq', 'migrate'].includes(name)) continue;
+      const url = /^\s+RABBITMQ_URL: amqp:\/\/([^:]+):\$\{([A-Z_]+):/m.exec(text);
+      expect(text.includes('RABBITMQ'), name).toBe(url !== null);
+      if (!url) continue;
+      expect(url[1], name).toBe(`atlas_${name.replaceAll('-', '_')}`);
+      expect(url[2], name).toBe(`RABBITMQ_PASSWORD_${name.replaceAll('-', '_').toUpperCase()}`);
+    }
+    expect(users.map((user) => user.service).sort()).toEqual(
+      Object.keys(services)
+        .filter((name) => name !== 'rabbitmq' && services[name].includes('RABBITMQ_URL'))
+        .sort(),
+    );
+  });
+
+  it('lets no service change topology, reach a queue directly, or read dead letters but custody', () => {
+    const readers = {};
+    for (const { service, configure, write, read } of users) {
+      expect(configure, service).toBe('^$');
+      // The default exchange reaches every queue by name; the dead-letter exchange is the broker's.
+      for (const exchange of ['amq.default', 'atlas.events.dlx', 'atlas.events.unrouted'])
+        expect(write.test(exchange), `${service} writes ${exchange}`).toBe(false);
+      for (const queue of names('queues')) {
+        expect(write.test(queue), `${service} writes ${queue}`).toBe(false);
+        if (read.test(queue)) (readers[queue] ??= []).push(service);
+      }
+    }
+    expect(readers).toEqual({
+      'audit-service.activity-recorded.v2': ['audit-platform-service'],
+      'audit-service.activity-recorded.v2.dlq': ['custody-service'],
+    });
+    const writers = (exchange) =>
+      users.filter((user) => user.write.test(exchange)).map((user) => user.service);
+    expect(writers('audit-service.activity-recorded.transfer')).toEqual(['audit-platform-service']);
+    expect(writers('audit-service.activity-recorded.replay')).toEqual(['custody-service']);
+  });
 
   const realm = JSON.parse(
     readFileSync(
@@ -74,12 +134,12 @@ describe('credentials given to containers', () => {
     ).toEqual(['atlas-svc-identity-platform-service']);
   });
 
-  it('lets only the gateway obtain a token for the issuer and audit platform processes', () => {
+  it('lets only the gateway obtain a token for the issuer, audit and custody processes', () => {
     const holders = (audience) =>
       realm.clients
         .filter((client) => client.optionalClientScopes?.includes(`aud-${audience}`))
         .map((client) => client.clientId);
-    for (const process of ['issuer-platform-service', 'audit-platform-service'])
+    for (const process of ['issuer-platform-service', 'audit-platform-service', 'custody-service'])
       expect(holders(process), process).toEqual(['atlas-svc-api-gateway']);
   });
 });

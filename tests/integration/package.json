@@ -14,6 +14,7 @@
     "@atlas/audit-platform-service": "workspace:*",
     "@atlas/audit-service": "workspace:*",
     "@atlas/contracts": "workspace:*",
+    "@atlas/custody-service": "workspace:*",
     "@atlas/database": "workspace:*",
     "@atlas/identity-platform-service": "workspace:*",
     "@atlas/identity-service": "workspace:*",

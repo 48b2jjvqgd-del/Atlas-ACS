@@ -9,6 +9,8 @@ import amqp, { type ChannelModel, type ConfirmChannel } from 'amqplib';
  * connection, confirm channels and readiness reporting.
  */
 export interface RabbitMqConnector {
+  /** The broker user of this connection: the sender's identity, which the broker vouches for. */
+  readonly username: string;
   connection(): Promise<ChannelModel>;
   createConfirmChannel(): Promise<ConfirmChannel>;
   check(): Promise<void>;
@@ -48,6 +50,7 @@ export function createRabbitMqConnector(options: {
   };
 
   return {
+    username: decodeURIComponent(new URL(options.url).username),
     connection,
     async createConfirmChannel() {
       return (await connection()).createConfirmChannel();

@@ -92,6 +92,24 @@ const declared: Record<
     register: ['P6', 'P7'],
     why: 'offboarding due-scan (ids only, ADR-041); platform issuer listing',
   },
+  'services/custody-service/src/ingest.ts': {
+    tokens: { inPlatformScope: 2 },
+    reasons: ['dead-letter.ingest'],
+    register: ['P9'],
+    why: 'takes dead letters of any issuer into custody (ADR-039)',
+  },
+  'services/custody-service/src/service.ts': {
+    tokens: { inPlatformScope: 3 },
+    reasons: ['dead-letter.platform-read'],
+    register: ['P10'],
+    why: 'counts per owner, and the list of dead letters of no issuer; an issuer’s use inScope',
+  },
+  'services/custody-service/src/replay.ts': {
+    tokens: { inPlatformScope: 2 },
+    reasons: ['dead-letter.platform-replay'],
+    register: ['P11'],
+    why: 'replay of dead letters of no issuer; an issuer’s are replayed in its own scope',
+  },
   'database/src/roles.ts': {
     tokens: { beginPlatform: 3 },
     reasons: [],

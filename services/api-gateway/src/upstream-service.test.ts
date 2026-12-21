@@ -20,6 +20,8 @@ describe('which process answers', () => {
     ['GET', '/v1/identity/platform-users', 'identity-platform-service'],
     ['PUT', `/v1/identity/platform-users/${T}/roles`, 'identity-platform-service'],
     ['POST', `/v1/identity/users/${T}/status`, 'identity-platform-service'],
+    ['GET', '/v1/dead-letters', 'custody-service'],
+    ['POST', '/v1/dead-letters/replays', 'custody-service'],
     ['GET', '/v1/audit/events', 'audit-platform-service'],
     ['GET', `/v1/audit/chains/${T}/verify`, 'audit-service'],
     ['GET', '/v1/audit/chains/platform/verify', 'audit-platform-service'],

@@ -90,6 +90,9 @@ export const platformReasons = [
   'identity.account-status',
   'audit.append',
   'audit.platform-read',
+  'dead-letter.ingest',
+  'dead-letter.platform-read',
+  'dead-letter.platform-replay',
 ] as const;
 export type PlatformReason = (typeof platformReasons)[number];
 

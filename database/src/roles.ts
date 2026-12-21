@@ -93,11 +93,14 @@ export const restrictedTables: Readonly<Record<string, Readonly<Record<string, s
   // The request process reads the trail and cannot write it; its refusals go into the outbox,
   // which it can only append to (ADR-042).
   audit: { audit_record: 'SELECT', outbox: 'INSERT' },
+  // Dead letters are reached only through functions, by either login (ADR-039).
+  ops: { dead_letter: null, dead_letter_replay: null, outbox: 'INSERT' },
 };
 
 /** What a platform login gets instead, where it differs: the process that writes and relays. */
 export const platformTablePrivileges: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   audit: { audit_record: 'SELECT, INSERT', outbox: 'SELECT, INSERT, UPDATE, DELETE' },
+  ops: { outbox: 'SELECT, INSERT, UPDATE, DELETE' },
 };
 
 /**
