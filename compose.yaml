@@ -427,6 +427,7 @@ services:
       <<: *service-env
       PORT: 4007
       DATABASE_URL: postgres://atlas_challenge_engine:${DB_PASSWORD_CHALLENGE_ENGINE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      VALKEY_URL: redis://:${VALKEY_PASSWORD:?run pnpm setup:env}@valkey:6379/0
     ports: ['127.0.0.1:4007:4007']
 
   issuer-service:

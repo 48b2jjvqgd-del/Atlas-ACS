@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -19,6 +19,29 @@ describe('credentials given to containers', () => {
   it('finds the services', () => {
     expect(Object.keys(services).length).toBeGreaterThan(20);
     expect(services['issuer-service']).toContain('DB_PASSWORD_ISSUER_SERVICE');
+  });
+
+  it('gives each service a connection for every data store it declares, and no other', () => {
+    // A store missing here fails only at startup in the full stack; an extra one is a needless credential.
+    const root = join(import.meta.dirname, '..', 'services');
+    for (const name of readdirSync(root)) {
+      const source = readFileSync(join(root, name, 'src', 'service.ts'), 'utf8');
+      const declared =
+        (source.match(/dependencies: \[([^\]]*)\]/)?.[1] ?? '').match(/[a-z]+/g) ?? [];
+      const text = services[name] ?? '';
+      expect({ name, valkey: /^\s+VALKEY_URL:/m.test(text) }).toEqual({
+        name,
+        valkey: declared.includes('valkey'),
+      });
+      expect({ name, rabbitmq: /^\s+RABBITMQ_URL:/m.test(text) }).toEqual({
+        name,
+        rabbitmq: declared.includes('rabbitmq'),
+      });
+      expect({ name, postgres: /^\s+(PLATFORM_)?DATABASE_URL:/m.test(text) }).toEqual({
+        name,
+        postgres: declared.includes('postgres'),
+      });
+    }
   });
 
   it('gives each platform database login to one process, and to the migration job', () => {
