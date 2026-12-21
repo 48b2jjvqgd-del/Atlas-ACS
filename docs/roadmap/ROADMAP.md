@@ -320,7 +320,19 @@ proposed F-02 implementation plan, outside the repository. The activities are na
 F02-S7 to distinguish them from the ATLAS stages (Stage 2 to Stage 7 below are unrelated). Each
 activity requires explicit owner authorisation before work on it begins, and must present passing
 evidence for its gates before the next one starts; approval of the sequence would not by itself
-authorise any activity. None has started.
+authorise any activity. **F02-S0** was authorised on 13 December 2026. The owner approved the
+RabbitMQ 4.4.1 pin on 13 December 2026 (D-12), and `compose.yaml` pins
+`rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a`.
+The digest, the multi-platform index and the linux/amd64 and linux/arm64/v8 manifests were
+verified (raw evidence: `tests/evidence/rabbitmq/`); the preliminary baseline passed on 4.4.1; and an
+upgrade of a disposable 4.4.0 volume to 4.4.1 passed. F02-S0 is **not complete**: the upgrade test on
+a consistent copy of the existing development broker volume is outstanding (it needs the shared
+broker stopped briefly, with the owner's agreement). The shared development broker has not been
+upgraded and still runs 4.4.0 ([F02_S0_RABBITMQ_DIGEST.md](../security/F02_S0_RABBITMQ_DIGEST.md)).
+ADR-039 **slice A** (per-service broker users, dead-letter custody and audited single-person replay)
+was implemented on the F-02 branch under the owner's separate authorisation of 16 December 2026. It
+covers parts of F02-S2, F02-S4 and F02-S5 but does not pass any of their gates; F02-S1, F02-S3,
+F02-S6 and F02-S7 have not started (ADR-039, "Slice A").
 
 | Activity                                 | Purpose                                                                                                                                                     | Depends on                                                       | Gate groups                                     |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------------------------- |
@@ -335,8 +347,8 @@ authorise any activity. None has started.
 
 AM-17 (broker evidence on the owner-approved RabbitMQ 4.4.1 digest) passes only when every broker
 gate, including the F02-S4 and F02-S5 isolation and adversarial tests, has passed on that digest. The
-existing RabbitMQ 4.4.0 evidence remains valid for the current implementation but does not satisfy
-AM-17. Completing F02-S0 to F02-S7 would meet only the custody, replay and retirement part of entry
+RabbitMQ 4.4.0 evidence recorded before the pin (ADR-038, MESSAGING.md) does not satisfy AM-17, and
+neither does the F02-S0 preliminary baseline on 4.4.1. Completing F02-S0 to F02-S7 would meet only the custody, replay and retirement part of entry
 condition 1; the three tables above and entry conditions 2 to 4 have their own requirements.
 F02-S4 contributes to entry condition 4 but does not by itself close it: entry condition 4 closes
 only when every requirement listed under it has been implemented, tested and independently
@@ -345,7 +357,10 @@ open (SECURITY_MODEL "F-02 implementation acceptance matrix").
 
 **Deferred to production hardening** (documented, not Stage 1B entry conditions):
 
-- F-03 gateway outbox recovery after a crash and container recreate.
+- F-03 gateway outbox recovery after a crash and container recreate (VK-2 in the
+  [lifecycle blocker register](../security/LIFECYCLE_BLOCKER_REGISTER.md), which also tracks the
+  related open gateway audit-loss finding VK-1 and the lifecycle recovery issues; none of them is a
+  Stage 1B entry condition unless the owner decides otherwise).
 - F-05 trusted-proxy ranges.
 - F-06 runtime container hardening.
 - F-09 Keycloak `manage-users` reduction.

@@ -125,7 +125,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             return;
           }
         } catch {
-          /* fall through: the local session is gone either way */
+          // Not confirmed (VK-4): the gateway answered with an error or could not be reached, so
+          // the server-side session may still exist. Never present this as a completed sign-out.
+          configureApi({});
+          window.location.assign('/signed-out?signOut=incomplete');
+          return;
         }
         window.location.assign('/signed-out');
       },

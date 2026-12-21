@@ -94,7 +94,8 @@ services:
       start_interval: 1s
 
   rabbitmq:
-    # 4.4.1, pinned by digest: authorised by the owner for isolated testing of ADR-039.
+    # 4.4.1, pinned by its multi-platform index digest: owner decision D-12 (13 December 2026).
+    # See docs/security/F02_S0_RABBITMQ_DIGEST.md. Not a production deployment approval.
     image: rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a
     restart: unless-stopped
     hostname: atlas-rabbitmq

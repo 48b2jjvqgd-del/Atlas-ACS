@@ -750,13 +750,24 @@ whole remains _Proposed_ and is not accepted by it.
   risk R-04). Direct DLQ replay will be replaced by custody replay (ADR-039). None of this is
   implemented; acceptance gates AM-16, AM-17, AM-19 and AM-20 are open.
 
-**RabbitMQ version.** The broker facts in this ADR were obtained with RabbitMQ 4.4.0 and remain the
-evidence for main, which runs `rabbitmq:4.4.0-management-alpine` (pinned by tag in `compose.yaml`).
-**4.4.0 evidence does not satisfy F-02 gate AM-17.** On the F-02 branch the owner authorised RabbitMQ
-4.4.1 for isolated testing (16 December 2026), and `compose.yaml` pins
-`rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a`.
-Every broker test on the branch has run against that digest. Whether this digest is the one approved
-for AM-17 is for the owner to confirm.
+**RabbitMQ version.** The broker facts in this ADR were obtained with RabbitMQ 4.4.0. The owner
+approved the RabbitMQ 4.4.1 pin on 13 December 2026 (**D-12**, lifecycle blocker register), and
+`compose.yaml` references
+`rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a`
+(multi-platform index; the index and the linux/amd64 and linux/arm64/v8 manifests verified; see
+[F02_S0_RABBITMQ_DIGEST.md](../security/F02_S0_RABBITMQ_DIGEST.md)). Every broker test on the F-02 branch
+has run against that digest. D-12 covers the version, the digest verification, the controlled pin and
+upgrade, and the associated testing; it is **not** a production deployment approval. The upgrade test on
+a copy of the existing development volume is outstanding, and the shared development broker still runs
+4.4.0 until it is recreated. **Neither the 4.4.0 facts nor the preliminary 4.4.1 baseline satisfy F-02
+gate AM-17 by themselves**; AM-17 passes only when every required broker verification passes on the
+pinned digest.
+
+_Correction (21 December 2026)._ The F-02 branch text of 16 to 21 December said that whether this digest
+was the one approved for AM-17 was "for the owner to confirm". That was wrong: D-12 had been recorded only
+in uncommitted work in the main working tree, which the branch did not contain. The owner confirmed on
+21 December 2026 that D-12 approved exactly this digest on 13 December. The 16 December authorisation of
+4.4.1 for isolated testing of ADR-039 stands as a separate, later record.
 
 ---
 

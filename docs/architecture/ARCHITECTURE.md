@@ -217,11 +217,18 @@ Details — headers, timeouts, retries, topology, delivery guarantees — are in
 | ------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | PostgreSQL 18             | Primary relational store, schema per service                                                          | `postgres:18.6-alpine`                                  |
 | Valkey 9                  | Low-latency transient state (transaction/challenge sessions, rate limits); Redis-protocol compatible  | `valkey/valkey:9.1.3-alpine`                            |
-| RabbitMQ 4                | Event bus (topic exchange, quorum queues, at-least-once dead-lettering; [MESSAGING.md](MESSAGING.md)) | `rabbitmq:4.4.1-management-alpine` (pinned by digest)   |
+| RabbitMQ 4                | Event bus (topic exchange, quorum queues, at-least-once dead-lettering; [MESSAGING.md](MESSAGING.md)) | `rabbitmq:4.4.1-management-alpine`, pinned (below)      |
 | Keycloak 26               | OpenID Connect provider: portal sign-in (with TOTP), service clients, user administration             | `quay.io/keycloak/keycloak:26.8.0`                      |
 | Jaeger 2                  | OTLP trace receiver and trace UI (Stage 1A)                                                           | `jaegertracing/jaeger:2.22.0`                           |
 | Mailpit                   | Captures email locally (future OTP-by-email simulation)                                               | `axllent/mailpit:v1.33.0`                               |
 | Prometheus 3 / Grafana 13 | Metrics collection and dashboards                                                                     | `prom/prometheus:v3.16.0`, `grafana/grafana-oss:13.0.2` |
+
+RabbitMQ is pinned by its owner-approved multi-platform index digest (D-12, 13 December 2026):
+`rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a`.
+The digest evidence is in
+[F02_S0_RABBITMQ_DIGEST.md](../security/F02_S0_RABBITMQ_DIGEST.md). A local stack created
+before the pin keeps running its 4.4.0 broker until Compose recreates the container, which upgrades
+its existing volume in place.
 
 OpenTelemetry tracing is enabled by setting `OTEL_EXPORTER_OTLP_ENDPOINT` (Compose points it at
 Jaeger). Instrumented: inbound and outbound HTTP (including `fetch`), PostgreSQL queries within a

@@ -1,0 +1,21 @@
+# Executed reproduction, 13 December 2026. Synthetic data, disposable Valkey 9.1.3
+# (valkey/valkey@sha256:bf09d58e…), RabbitMQ and IdP unreachable. Excerpt: relevant lines only,
+# unedited apart from omission. Source script: scratch vk1.mts / vk2.mts (superseded by
+# tests/integration/gateway-audit-defects.test.ts).
+# VK-1 sign-out, FAULT=none
+
+=== VK-1 FAULT=none
+before: keys = [
+  'atlas:api-gateway:session:6d30917252c5f4ec07af9b36dfe62f5049ba9e76551422522a211d2ba558c985'
+]
+HTTP 200 {"data":{"endSessionUrl":"https://idp.test/realms/atlas/protocol/openid-connect/logout?post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fsigned-out&client_id=atlas-gateway"},"meta":{"correlationId":"e9d8b530-2f5a-4745-a839-4f8eb8ad3cbc","apiVersion":"v1"}}
+after: keys = [
+  'atlas:api-gateway:outbox',
+  'atlas:api-gateway:ratelimit:POST/v1/auth/logout:s:be5700fb47645d774d2b1e49891ab9cc'
+]
+after: LLEN outbox = 1
+after: LRANGE outbox = {"envelope":{"specversion":"1.0","id":"ca4b8ab3-47dd-45e9-ab2a-394e92289c55","source":"urn:atlas:service:api-gateway","type":"atlas.platform.activity-recorded.v1","time":"2026-12-13T22:23:37.950Z","datacontenttype":"application/json","dataschema":"urn:atlas:contract:event:atlas.platform.activity-recorded.v1","correlationid":"e9d8b530-2f5a-4745-a839-4f8eb8ad3cbc","data":{"occurredAt":"2026-12-13T22
+{"level":"warn","time":"2026-12-13T22:23:38.614Z","service":"api-gateway","version":"0.1.0","environment":"test","eventType":"atlas.platform.activity-recorded.v1","attempt":1,"error":{"name":"Error"},"message":"publish failed; retrying"}
+{"level":"warn","time":"2026-12-13T22:23:38.815Z","service":"api-gateway","version":"0.1.0","environment":"test","eventType":"atlas.platform.activity-recorded.v1","attempt":2,"error":{"name":"Error"},"message":"publish failed; retrying"}
+{"level":"warn","time":"2026-12-13T22:23:39.217Z","service":"api-gateway","version":"0.1.0","environment":"test","eventId":"ca4b8ab3-47dd-45e9-ab2a-394e92289c55","failures":1,"error":{"name":"Error"},"message":"audit event publish failed; will retry"}
+atlas_http_request_duration_seconds_count{service="api-gateway",method="POST",route="/v1/auth/logout",status_code="200"} 1

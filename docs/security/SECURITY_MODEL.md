@@ -570,8 +570,12 @@ cannot know which tenants they belong to.
   its chain (one per issuer, one platform chain); `GET /v1/audit/chains/{chain}/verify` recomputes it.
   Triggers reject UPDATE, DELETE and TRUNCATE for every role. Anchoring chain heads externally is planned.
 - Authentication decisions reference the exact configuration versions used (see DATA_MODEL.md).
-- Delivery uses a transactional outbox (PostgreSQL services) or a durable Valkey outbox (gateway), so
-  a change cannot commit without its audit event, and on the **producer side** a broker outage delays
+- Delivery uses a transactional outbox (PostgreSQL services) or a Valkey outbox (gateway). For the
+  PostgreSQL services a change cannot commit without its audit event. **The gateway's Valkey outbox
+  is not durable as configured** (VK-1, open, High): the operation succeeds even if the enqueue fails
+  (the failure is only logged), and with the default `appendfsync everysec` an acknowledged entry can
+  be lost by a Valkey process or host crash ([lifecycle blocker register](LIFECYCLE_BLOCKER_REGISTER.md#vk-1--gateway-audit-events-can-be-lost)).
+  On the **producer side** a broker outage delays
   but does not lose events (the row stays in the outbox until the broker confirms it). On the
   **broker side** every queue is a quorum queue and every move between queues (retry, return from a
   delay queue, dead-lettering) is confirmed by the target before the source releases the message
@@ -760,8 +764,11 @@ cannot know which tenants they belong to.
 - Permission changes take up to 10 seconds to reach other services (principal cache).
 - Events are not ordered end to end (ADR-037). No Stage 1A consumer needs order; a future consumer
   that applies state changes must use a per-aggregate version, not arrival order.
-- Audit events from producers are at-least-once; the consumer deduplicates by id. Chain heads are not
-  yet anchored outside the database, so a database superuser could rebuild a chain consistently.
+- Audit events from producers are at-least-once; the consumer deduplicates by id. Exception: the
+  gateway's audit events can be lost (VK-1). Chain heads are not yet anchored outside the database,
+  so a database superuser could rebuild a chain consistently, and a restore that removes the newest
+  records is not detected (R-3n). Open lifecycle, audit-durability and recovery issues are tracked in
+  the [lifecycle blocker register](LIFECYCLE_BLOCKER_REGISTER.md).
 - Failed sign-in events are ingested from Keycloak every 30 seconds (not real time).
 - Access-denied events are not sampled: a scripted attacker could inflate the audit trail (they are
   rate limited at the gateway).

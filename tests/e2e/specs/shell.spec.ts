@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { gatewayDown, signedOut, signIn } from './fixtures';
 
 test.describe('signed out', () => {
@@ -34,6 +34,59 @@ test.describe('signed out', () => {
   test('explains a refused sign-in on the signed-out page', async ({ page }) => {
     await page.goto('/signed-out?reason=no-account');
     await expect(page.getByTestId('signed-out-message')).toContainText('no ATLAS account');
+  });
+
+  test('never presents an unconfirmed sign-out as completed (VK-4)', async ({ page }) => {
+    await page.goto('/signed-out?signOut=incomplete');
+    await expect(page.getByRole('heading', { name: 'Sign-out not confirmed' })).toBeVisible();
+    await expect(page.getByTestId('signed-out-message')).toContainText('may still be active');
+    await expect(page.getByText('You have signed out')).toHaveCount(0);
+  });
+});
+
+test.describe('sign-out outcome (VK-4)', () => {
+  const openSignOut = async (page: Page) => {
+    await page.goto('/platform');
+    await page.locator('button[aria-haspopup="menu"]').first().click();
+    await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  };
+
+  test('reports an unconfirmed sign-out when the gateway refuses it', async ({ page }) => {
+    await signIn(page, 'platform-admin');
+    await page.route('**/api/v1/auth/logout', (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/problem+json',
+        body: JSON.stringify({
+          type: 'urn:atlas:problem:service-unavailable',
+          title: 'Service unavailable',
+          status: 503,
+          detail: 'Sign-out could not be confirmed.',
+          code: 'SERVICE_UNAVAILABLE',
+          correlationId: '00000000-0000-4000-8000-000000000000',
+        }),
+      }),
+    );
+    await openSignOut(page);
+    await page.waitForURL(/\/signed-out\?signOut=incomplete$/);
+    await expect(page.getByRole('heading', { name: 'Sign-out not confirmed' })).toBeVisible();
+  });
+
+  test('reports a completed sign-out only when the gateway confirms it', async ({ page }) => {
+    await signIn(page, 'platform-admin');
+    await page.route('**/api/v1/auth/logout', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data: { endSessionUrl: null },
+          meta: { correlationId: '00000000-0000-4000-8000-000000000000', apiVersion: 'v1' },
+        }),
+      }),
+    );
+    await openSignOut(page);
+    await page.waitForURL(/\/signed-out$/);
+    await expect(page.getByRole('heading', { name: 'You have signed out' })).toBeVisible();
   });
 });
 

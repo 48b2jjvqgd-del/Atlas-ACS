@@ -22,6 +22,24 @@ import type { Redis } from 'ioredis';
  *
  * Idle expiry slides with activity but never passes the absolute expiry. Expired sessions cannot
  * be used even if Valkey has not yet evicted them.
+ *
+ * Revocation (VK-4). Revoking a session writes a revocation marker
+ *
+ *   key    atlas:api-gateway:session-revoked:<sha256(session id)>
+ *   TTL    at least the longest the session could still have lived (see REVOKE_SCRIPT)
+ *
+ * and deletes the session key, in ONE Lua script. Every other read and write of a session is also a
+ * Lua script that checks the marker. Valkey runs each script atomically: no other command runs
+ * between its first and last step, on any connection. Each script is therefore a single
+ * linearisation point, and these hold for every gateway instance sharing the Valkey:
+ *   - after a revocation is acknowledged, no read returns the session (reads reject a marked id);
+ *   - no write can recreate or extend it (updates need the key to exist AND no marker; creation
+ *     needs neither the key nor a marker), so a request that loaded the session before the
+ *     revocation and writes afterwards is refused, whatever the interleaving;
+ *   - a revocation that Valkey did not acknowledge is reported as a failure, never as success.
+ * A request already past its authorisation check when the revocation lands is NOT cancelled: it
+ * completes with the authority it was checked with. Its next session read or write is refused.
+ * Cluster mode is not supported as written: the two keys are not hash-tagged to one slot.
  */
 export interface SessionRecord {
   subject: string;
@@ -70,8 +88,69 @@ export function deriveRateLimitKey(sessionEncryptionKey: Buffer): Buffer {
   );
 }
 
+/**
+ * Lua scripts for every session read and write (VK-4). KEYS[1] is the session key and KEYS[2] its
+ * revocation marker; ioredis adds the key prefix to both. The `#!lua` line makes Valkey check the
+ * script's flags before running any of it: a script without `no-writes` is refused as a whole,
+ * before its first step, on a read-only replica or under MISCONF, so none of them half-runs there.
+ */
+
+/** Value of the session, or nil when absent or revoked. Read-only: works under OOM and on replicas. */
+const READ_SCRIPT = `#!lua flags=no-writes
+if redis.call('EXISTS', KEYS[2]) == 1 then return false end
+return redis.call('GET', KEYS[1])`;
+
+/** Sign-in only: creates the session unless the id exists or was ever revoked. 1 created, 0 not. */
+const CREATE_SCRIPT = `#!lua
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+if redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2], 'NX') then return 1 end
+return 0`;
+
+/** Rewrites an EXISTING, unrevoked session. 1 written, 0 refused (absent, expired or revoked). */
+const UPDATE_SCRIPT = `#!lua
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1`;
+
+/**
+ * Revokes a session: records the marker, then deletes the session. Returns 1 if a session was
+ * deleted, 0 if there was none (already revoked, expired or never existed: idempotent).
+ *
+ *  - `allow-oom`: revocation must succeed when Valkey refuses ordinary writes for lack of memory
+ *    (`maxmemory` with `noeviction`, the original VK-4 fault). The marker is a few dozen bytes.
+ *  - The marker is written FIRST. If anything after it fails, the session is already unusable;
+ *    the caller still receives the error and reports the sign-out as not confirmed.
+ *  - Marker TTL = the largest of: ARGV[1] (the caller's bound: the configured absolute lifetime,
+ *    or the record's own absolute expiry if later), the session key's remaining TTL plus ARGV[2]
+ *    (so a configuration change that shortens lifetimes can never let the marker expire before the
+ *    key it replaced), and any existing marker's remaining TTL (never shortened). A marker that
+ *    already exists without an expiry (PTTL -1; never written by this code) is left as it is.
+ *    A session key without an expiry (PTTL -1) contributes nothing; it is deleted all the same.
+ */
+const REVOKE_SCRIPT = `#!lua flags=allow-oom
+local ttl = tonumber(ARGV[1])
+local remaining = redis.call('PTTL', KEYS[1])
+if remaining > 0 and remaining + tonumber(ARGV[2]) > ttl then ttl = remaining + tonumber(ARGV[2]) end
+local marked = redis.call('PTTL', KEYS[2])
+if marked == -1 then return redis.call('DEL', KEYS[1]) end
+if marked > ttl then ttl = marked end
+redis.call('SET', KEYS[2], '1', 'PX', ttl)
+return redis.call('DEL', KEYS[1])`;
+
+/** Extra marker lifetime beyond any computed bound, covering clock skew between instances. */
+export const REVOCATION_MARGIN_MS = 15 * 60_000;
+
+interface SessionCommands {
+  atlasSessionRead(key: string, marker: string): Promise<string | null>;
+  atlasSessionCreate(key: string, marker: string, value: string, ttl: number): Promise<number>;
+  atlasSessionUpdate(key: string, marker: string, value: string, ttl: number): Promise<number>;
+  atlasSessionRevoke(key: string, marker: string, ttl: number, margin: number): Promise<number>;
+}
+
 export class SessionStore {
   readonly #key: Buffer;
+  readonly #commands: SessionCommands;
   /** Purpose-separated from #key (HKDF); used only for rate-limit identities, never logged. */
   readonly #rateLimitKey: Buffer;
 
@@ -84,6 +163,16 @@ export class SessionStore {
     if (this.#key.length !== 32)
       throw new Error('SESSION_ENCRYPTION_KEY must be 32 bytes (64 hex characters)');
     this.#rateLimitKey = deriveRateLimitKey(this.#key);
+    // EVALSHA with a fallback to EVAL; idempotent if another store on this client defined them.
+    for (const [name, lua] of [
+      ['atlasSessionRead', READ_SCRIPT],
+      ['atlasSessionCreate', CREATE_SCRIPT],
+      ['atlasSessionUpdate', UPDATE_SCRIPT],
+      ['atlasSessionRevoke', REVOKE_SCRIPT],
+    ] as const) {
+      redis.defineCommand(name, { numberOfKeys: 2, lua });
+    }
+    this.#commands = redis as unknown as SessionCommands;
   }
 
   static newId(): string {
@@ -96,6 +185,15 @@ export class SessionStore {
 
   private storageKey(id: string): string {
     return `session:${createHash('sha256').update(id).digest('hex')}`;
+  }
+
+  private revocationKey(id: string): string {
+    return `session-revoked:${createHash('sha256').update(id).digest('hex')}`;
+  }
+
+  /** The stored value, or null when absent or revoked. Throws when the store cannot be read. */
+  private async fetch(id: string): Promise<string | null> {
+    return this.#commands.atlasSessionRead(this.storageKey(id), this.revocationKey(id));
   }
 
   /**
@@ -145,38 +243,78 @@ export class SessionStore {
     };
   }
 
-  async save(id: string, session: SessionRecord): Promise<void> {
+  /**
+   * Stores a NEW session (sign-in only). Returns false, writing nothing, if the id already exists
+   * or was ever revoked: a sign-in never takes over an existing or revoked id. Every later change
+   * goes through `update`.
+   */
+  async save(id: string, session: SessionRecord): Promise<boolean> {
+    const ttl = Math.min(session.idleExpiresAt, session.absoluteExpiresAt) - Date.now();
+    if (ttl <= 0) return false;
+    const created = await this.#commands.atlasSessionCreate(
+      this.storageKey(id),
+      this.revocationKey(id),
+      this.encrypt(session),
+      ttl,
+    );
+    return created === 1;
+  }
+
+  /**
+   * Rewrites an EXISTING session (slid expiry, refreshed tokens, view-as or control changes).
+   * Atomically writes only if the key still exists and the id is not revoked, so a request that
+   * loaded the session before a sign-out cannot bring it back or extend it afterwards (VK-4).
+   * Returns false when the session no longer exists (revoked or expired): the caller must treat
+   * the request as unauthenticated.
+   */
+  async update(id: string, session: SessionRecord): Promise<boolean> {
     const ttl = Math.min(session.idleExpiresAt, session.absoluteExpiresAt) - Date.now();
     if (ttl <= 0) {
-      await this.destroy(id);
-      return;
+      await this.destroy(id, session);
+      return false;
     }
-    await this.redis.set(this.storageKey(id), this.encrypt(session), 'PX', ttl);
+    const written = await this.#commands.atlasSessionUpdate(
+      this.storageKey(id),
+      this.revocationKey(id),
+      this.encrypt(session),
+      ttl,
+    );
+    return written === 1;
+  }
+
+  /**
+   * Reads a session with no side effects: no expiry check, no deletion, no write. Used by sign-out,
+   * which must revoke whatever is stored without loading, sliding or refreshing it (VK-4).
+   * Undefined when absent, revoked or undecryptable. Throws when the store cannot be read.
+   */
+  async read(id: string): Promise<SessionRecord | undefined> {
+    const stored = await this.fetch(id);
+    return stored ? this.decrypt<SessionRecord>(stored) : undefined;
   }
 
   /** Loads a session; returns `expired` for one past its idle or absolute expiry. */
   async load(
     id: string,
   ): Promise<{ session: SessionRecord } | { expired: true; previous: SessionRecord } | undefined> {
-    const stored = await this.redis.get(this.storageKey(id));
+    const stored = await this.fetch(id);
     if (!stored) return undefined;
     const session = this.decrypt<SessionRecord>(stored);
     if (!session) return undefined;
     const now = Date.now();
     if (now >= session.idleExpiresAt || now >= session.absoluteExpiresAt) {
-      await this.destroy(id);
+      await this.destroy(id, session);
       return { expired: true, previous: session };
     }
     return { session };
   }
 
   /**
-   * True only when a session with this id exists, decrypts and authenticates under this
-   * gateway's key, and is within both expiries. No side effects (nothing is destroyed, slid or
+   * True only when a session with this id exists, is not revoked, decrypts and authenticates under
+   * this gateway's key, and is within both expiries. No side effects (nothing is destroyed, slid or
    * audited): used to decide whether a request may have a per-session rate-limit identity.
    */
   async isActive(id: string): Promise<boolean> {
-    const stored = await this.redis.get(this.storageKey(id));
+    const stored = await this.fetch(id);
     if (!stored) return false;
     const session = this.decrypt<SessionRecord>(stored);
     if (!session) return false;
@@ -192,8 +330,24 @@ export class SessionStore {
     };
   }
 
-  async destroy(id: string): Promise<void> {
-    await this.redis.del(this.storageKey(id));
+  /**
+   * Revokes a session: records the revocation marker and deletes the session, atomically (see
+   * REVOKE_SCRIPT). Idempotent: true if a session was deleted, false if there was none. Throws when
+   * the store refuses or cannot be reached, so callers never mistake a failed revocation for a
+   * revoked session. `record`, when known, extends the marker to that session's own absolute expiry.
+   */
+  async destroy(id: string, record?: SessionRecord): Promise<boolean> {
+    const bound = Math.max(
+      this.timeouts.absoluteMs,
+      record ? record.absoluteExpiresAt - Date.now() : 0,
+    );
+    const deleted = await this.#commands.atlasSessionRevoke(
+      this.storageKey(id),
+      this.revocationKey(id),
+      bound + REVOCATION_MARGIN_MS,
+      REVOCATION_MARGIN_MS,
+    );
+    return deleted > 0;
   }
 
   async saveLoginState(state: string, value: LoginState): Promise<void> {

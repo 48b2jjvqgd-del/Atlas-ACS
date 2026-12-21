@@ -12,23 +12,49 @@ import {
   tokensMatch,
 } from './sessions.js';
 
-/** Minimal in-memory stand-in for the Valkey commands the store uses. */
+/**
+ * Minimal in-memory stand-in for the Valkey commands the store uses, including the semantics of
+ * its Lua scripts (marker checks, create-only, update-only, revoke). TTLs are not modelled; the
+ * real scripts and TTLs are exercised against Valkey in tests/integration.
+ */
 function fakeRedis() {
   const data = new Map<string, string>();
   return {
     data,
     client: {
-      set: async (key: string, value: string) => void data.set(key, value),
-      get: async (key: string) => data.get(key) ?? null,
-      getdel: async (key: string) => {
-        const value = data.get(key) ?? null;
-        data.delete(key);
+      defineCommand: () => undefined,
+      atlasSessionRead: async (k: string, marker: string) =>
+        data.has(marker) ? null : (data.get(k) ?? null),
+      atlasSessionCreate: async (k: string, marker: string, value: string) => {
+        if (data.has(marker) || data.has(k)) return 0;
+        data.set(k, value);
+        return 1;
+      },
+      atlasSessionUpdate: async (k: string, marker: string, value: string) => {
+        if (data.has(marker) || !data.has(k)) return 0;
+        data.set(k, value);
+        return 1;
+      },
+      atlasSessionRevoke: async (k: string, marker: string) => {
+        data.set(marker, '1');
+        return data.delete(k) ? 1 : 0;
+      },
+      set: async (k: string, value: string) => {
+        data.set(k, value);
+        return 'OK';
+      },
+      get: async (k: string) => data.get(k) ?? null,
+      getdel: async (k: string) => {
+        const value = data.get(k) ?? null;
+        data.delete(k);
         return value;
       },
-      del: async (key: string) => void data.delete(key),
     } as unknown as Redis,
   };
 }
+
+const sessionKeys = (data: Map<string, string>) =>
+  [...data.keys()].filter((k) => k.startsWith('session:'));
 
 const key = 'a'.repeat(64);
 const fields = {
@@ -42,6 +68,92 @@ const fields = {
   idToken: 'id-token',
   amr: ['pwd'],
 };
+
+describe('SessionStore revocation semantics (VK-4)', () => {
+  it('never recreates or extends a revoked session through update', async () => {
+    const redis = fakeRedis();
+    const store = new SessionStore(redis.client, key, { idleMs: 60_000, absoluteMs: 3_600_000 });
+    const id = SessionStore.newId();
+    const session = store.create(fields);
+    expect(await store.save(id, session)).toBe(true);
+    expect(await store.update(id, store.touch(session))).toBe(true);
+    expect(await store.destroy(id)).toBe(true);
+    // A request that loaded the session before the sign-out tries to persist its slide.
+    expect(await store.update(id, store.touch(session))).toBe(false);
+    expect(sessionKeys(redis.data)).toHaveLength(0);
+  });
+
+  it('never lets a sign-in take over an existing or revoked id', async () => {
+    const redis = fakeRedis();
+    const store = new SessionStore(redis.client, key, { idleMs: 60_000, absoluteMs: 3_600_000 });
+    const id = SessionStore.newId();
+    expect(await store.save(id, store.create(fields))).toBe(true);
+    expect(await store.save(id, store.create(fields))).toBe(false); // exists
+    await store.destroy(id);
+    expect(await store.save(id, store.create(fields))).toBe(false); // revoked
+    expect(sessionKeys(redis.data)).toHaveLength(0);
+  });
+
+  it('rejects a revoked id on every read path, even if a session record is present', async () => {
+    const redis = fakeRedis();
+    const store = new SessionStore(redis.client, key, { idleMs: 60_000, absoluteMs: 3_600_000 });
+    const id = SessionStore.newId();
+    await store.save(id, store.create(fields));
+    const [storedKey, storedValue] = [...redis.data.entries()][0]!;
+    await store.destroy(id);
+    redis.data.set(storedKey, storedValue); // a record reappearing by any route
+    expect(await store.read(id)).toBeUndefined();
+    expect(await store.load(id)).toBeUndefined();
+    expect(await store.isActive(id)).toBe(false);
+    expect(await store.update(id, store.create(fields))).toBe(false);
+  });
+
+  it('revokes idempotently and reports whether anything was deleted', async () => {
+    const redis = fakeRedis();
+    const store = new SessionStore(redis.client, key, { idleMs: 60_000, absoluteMs: 3_600_000 });
+    const id = SessionStore.newId();
+    await store.save(id, store.create(fields));
+    expect(await store.destroy(id)).toBe(true);
+    expect(await store.destroy(id)).toBe(false);
+    expect(await store.destroy(SessionStore.newId())).toBe(false);
+  });
+
+  it('reads without side effects, even past expiry', async () => {
+    const redis = fakeRedis();
+    const store = new SessionStore(redis.client, key, { idleMs: 60_000, absoluteMs: 3_600_000 });
+    const id = SessionStore.newId();
+    const expired = { ...store.create(fields), idleExpiresAt: Date.now() + 5 };
+    await store.save(id, expired);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await store.read(id))?.userId).toBe(fields.userId);
+    expect(redis.data.size).toBe(1);
+    expect(await store.read(SessionStore.newId())).toBeUndefined();
+  });
+
+  it('propagates store errors from read, save, update and destroy instead of hiding them', async () => {
+    const failing = {
+      defineCommand: () => undefined,
+      atlasSessionRead: async () => {
+        throw new Error('down');
+      },
+      atlasSessionCreate: async () => {
+        throw new Error('OOM command not allowed');
+      },
+      atlasSessionUpdate: async () => {
+        throw new Error('OOM command not allowed');
+      },
+      atlasSessionRevoke: async () => {
+        throw new Error('NOPERM');
+      },
+    } as unknown as Redis;
+    const store = new SessionStore(failing, key, { idleMs: 60_000, absoluteMs: 3_600_000 });
+    const id = SessionStore.newId();
+    await expect(store.read(id)).rejects.toThrow('down');
+    await expect(store.save(id, store.create(fields))).rejects.toThrow('OOM');
+    await expect(store.update(id, store.create(fields))).rejects.toThrow('OOM');
+    await expect(store.destroy(id)).rejects.toThrow('NOPERM');
+  });
+});
 
 describe('SessionStore', () => {
   it('stores sessions encrypted under a hash of the id, never the raw id or tokens', async () => {
@@ -86,7 +198,8 @@ describe('SessionStore', () => {
       expired: true,
       previous: { userId: fields.userId },
     });
-    expect(redis.data.size).toBe(0);
+    // The session is gone; only its revocation marker remains.
+    expect(sessionKeys(redis.data)).toHaveLength(0);
   });
 
   it('makes sign-in state single-use', async () => {
@@ -119,10 +232,11 @@ describe('SessionStore', () => {
     expect(await other.isActive(id)).toBe(false);
 
     // Expired but not yet evicted: not active, and (unlike load) nothing is destroyed.
-    await store.save(id, { ...store.create(fields), idleExpiresAt: Date.now() + 5 });
+    const stale = SessionStore.newId();
+    await store.save(stale, { ...store.create(fields), idleExpiresAt: Date.now() + 5 });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(await store.isActive(id)).toBe(false);
-    expect(redis.data.size).toBe(1);
+    expect(await store.isActive(stale)).toBe(false);
+    expect(redis.data.size).toBe(2);
   });
 
   it('derives a rate-limit identity that reveals neither the id nor its storage key', async () => {

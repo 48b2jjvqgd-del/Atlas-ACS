@@ -103,6 +103,11 @@ export const definition = defineService({
     SESSION_ENCRYPTION_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/, 'must be 64 hex characters'),
     SESSION_IDLE_TIMEOUT_MS: positiveIntSchema.default(30 * 60_000),
     SESSION_ABSOLUTE_TIMEOUT_MS: positiveIntSchema.default(8 * 3600_000),
+    /**
+     * Failed sign-outs remembered in memory for refusal and retry (VK-4). Beyond this, the
+     * instance refuses every session as old as the one it could not remember (overflow guard).
+     */
+    SESSION_PENDING_REVOCATION_MAX: positiveIntSchema.default(10_000),
     /** Secure cookies (HTTPS, or http://localhost which browsers treat as secure). */
     COOKIE_SECURE: booleanStringSchema.default(true),
     UPSTREAM_TIMEOUT_MS: positiveIntSchema.default(10_000),
@@ -220,6 +225,113 @@ export const definition = defineService({
         serialiseCookie(cookies.session, '', { secure: config.COOKIE_SECURE, maxAgeSeconds: 0 }),
       );
 
+    /**
+     * Sign-outs whose revocation Valkey did not acknowledge (VK-4). Normally a revocation is a
+     * shared marker in Valkey that every gateway instance honours (SessionStore.destroy); this set
+     * covers only the case where Valkey refused or could not be reached, so nothing shared could be
+     * written. The id is refused on this instance at once, and the revocation is retried every
+     * second until it succeeds or the session would have expired anyway. Held in memory only: a
+     * restart before the retry succeeds loses the entry (logged at shutdown); other gateway
+     * instances do not see it until the retry succeeds. Bounded (SESSION_PENDING_REVOCATION_MAX)
+     * so that sign-out calls during an outage cannot exhaust memory; see the overflow guard below.
+     */
+    const pendingRevocations = new Map<string, number>(); // session id -> give up after (ms)
+
+    /**
+     * Overflow guard (VK-4). When a failed sign-out cannot be remembered because the pending set is
+     * full, its id is not kept, so this instance refuses EVERY session authenticated at or before
+     * that session (its `authenticatedAt` when the record was read; the current time when it could
+     * not be read) until that session would have reached its absolute expiry anyway. Without this,
+     * the id would be accepted here while Valkey reads work and writes fail (within 30 s of its last
+     * write, when no slide is needed) and everywhere once writes resume, because no marker exists.
+     * Two numbers, so memory stays bounded. Cost: users signed in before the overflow must sign in
+     * again on this instance; sessions created after it are unaffected. Not shared with other
+     * instances and lost on restart (logged at shutdown). The guard ends by itself at `until`.
+     */
+    const overflow = { cutoff: Number.NEGATIVE_INFINITY, until: 0 };
+    const refusedByOverflow = (record: SessionRecord) =>
+      Date.now() < overflow.until && record.authenticatedAt <= overflow.cutoff;
+    const retryPendingRevocations = async () => {
+      for (const [id, giveUpAt] of pendingRevocations) {
+        if (Date.now() >= giveUpAt) {
+          pendingRevocations.delete(id); // past its absolute expiry: unusable, and Valkey's TTL removes it
+          continue;
+        }
+        try {
+          await sessions.destroy(id);
+        } catch {
+          return; // the store still refuses; try again on the next tick
+        }
+        pendingRevocations.delete(id);
+        logger.info(
+          { pending: pendingRevocations.size },
+          'deferred sign-out completed: the session has been deleted',
+        );
+      }
+    };
+    const revocationTimer = setInterval(() => void retryPendingRevocations(), 1_000);
+    revocationTimer.unref();
+    context.onShutdown(async () => {
+      clearInterval(revocationTimer);
+      await retryPendingRevocations();
+      if (pendingRevocations.size > 0) {
+        logger.error(
+          { pending: pendingRevocations.size },
+          'gateway stopping with signed-out sessions it could not delete; they stay usable until they expire',
+        );
+      }
+      if (Date.now() < overflow.until) {
+        logger.error(
+          { refusingUntil: new Date(overflow.until).toISOString() },
+          'gateway stopping while refusing sessions older than a sign-out it could not record; after a restart they are accepted again until revoked or expired',
+        );
+      }
+    });
+
+    /**
+     * Persists a change to an EXISTING session. If the session is gone (signed out by a
+     * concurrent request, or expired), it is not recreated or extended and this request is
+     * refused (VK-4).
+     */
+    const persistSession = async (
+      id: string,
+      record: SessionRecord,
+      reply?: FastifyReply,
+    ): Promise<void> => {
+      if (
+        !pendingRevocations.has(id) &&
+        !refusedByOverflow(record) &&
+        (await sessions.update(id, record))
+      )
+        return;
+      if (reply) clearSessionCookie(reply);
+      throw new AtlasError('UNAUTHENTICATED', {
+        detail: 'Your session has ended. Please sign in again.',
+      });
+    };
+
+    /**
+     * Asks the identity provider to revoke this session's refresh token (best effort). That
+     * revokes the provider grant for this client only; it does not end the provider's SSO session
+     * (only the end-session redirect does that, if the browser follows it).
+     */
+    const revokeProviderGrant = async (
+      request: FastifyRequest,
+      record: SessionRecord,
+    ): Promise<'succeeded' | 'failed' | 'not-applicable'> => {
+      if (!record.refreshToken) return 'not-applicable';
+      try {
+        await oidc.revoke(record.refreshToken);
+        return 'succeeded';
+      } catch (error) {
+        request.log.warn(
+          { error: { name: (error as Error).name } },
+          'refresh-token revocation at sign-out failed',
+        );
+        return 'failed';
+      }
+    };
+
     const refreshing = new Map<string, Promise<SessionRecord | null>>();
     const refreshIfNeeded = async (
       id: string,
@@ -267,6 +379,11 @@ export const definition = defineService({
         return null;
       }
       const { id } = cookie;
+      if (pendingRevocations.has(id)) {
+        // Signed out, but the delete has not succeeded yet (VK-4): never usable again.
+        clearSessionCookie(reply);
+        return null;
+      }
       const loaded = await sessions.load(id);
       if (!loaded) {
         clearSessionCookie(reply);
@@ -289,9 +406,14 @@ export const definition = defineService({
           detail: 'Your session has expired. Please sign in again.',
         });
       }
+      if (refusedByOverflow(loaded.session)) {
+        // As old as a signed-out session this instance could not record (VK-4 overflow guard).
+        clearSessionCookie(reply);
+        return null;
+      }
       const refreshed = await refreshIfNeeded(id, loaded.session);
       if (!refreshed) {
-        await sessions.destroy(id);
+        await sessions.destroy(id, loaded.session);
         clearSessionCookie(reply);
         await recordAudit(request, {
           actor: {
@@ -314,7 +436,7 @@ export const definition = defineService({
         refreshed !== loaded.session ||
         touched.idleExpiresAt - loaded.session.idleExpiresAt > 30_000
       ) {
-        await sessions.save(id, touched);
+        await persistSession(id, touched, reply);
       }
       request.session = { id, record: touched };
       return request.session;
@@ -335,7 +457,7 @@ export const definition = defineService({
         correlationId: request.correlationId,
       });
       if (!principal || principal.status !== 'active') {
-        await sessions.destroy(request.session!.id);
+        await sessions.destroy(request.session!.id, record);
         throw new AtlasError('UNAUTHENTICATED', { detail: 'Your ATLAS account is not active' });
       }
       return applyMfaPolicy(principal, record.amr);
@@ -352,7 +474,7 @@ export const definition = defineService({
       if (!current) return;
       const record: SessionRecord = { ...session.record };
       delete record[mode];
-      await sessions.save(session.id, record);
+      await persistSession(session.id, record);
       session.record = record;
       await recordAudit(request, {
         actor: { type: 'user', id: record.userId, displayName: record.displayName },
@@ -547,7 +669,12 @@ export const definition = defineService({
           idToken: signedIn.idToken,
           amr: signedIn.amr,
         });
-        await sessions.save(id, record);
+        if (!(await sessions.save(id, record))) {
+          // A fresh 256-bit id that already exists or was revoked: never take it over (VK-4).
+          throw new AtlasError('SERVICE_UNAVAILABLE', {
+            detail: 'Sign-in could not be completed. Please try again.',
+          });
+        }
         reply.header('set-cookie', [
           serialiseCookie(cookies.login, '', { secure: config.COOKIE_SECURE, maxAgeSeconds: 0 }),
           serialiseCookie(cookies.session, id, { secure: config.COOKIE_SECURE }),
@@ -572,39 +699,163 @@ export const definition = defineService({
       '/v1/auth/logout',
       { config: { rateLimit: policies.session } },
       async (request, reply) => {
-        const session = await loadSession(request, reply).catch(() => null);
-        if (!session) {
+        /*
+         * Sign-out (VK-4). It never loads, slides, refreshes or writes the session: it reads what
+         * is stored (for the CSRF check, provider revocation and audit) and then revokes the id
+         * directly: one atomic Valkey script records a revocation marker that every gateway
+         * instance honours and deletes the session (SessionStore.destroy). Only an acknowledged
+         * revocation (or a confirmed absence) is reported as success. The browser cookie is
+         * expired in every outcome. A request on another connection that passed its authorisation
+         * check before the revocation is not cancelled; its next session read or write is refused.
+         *
+         * Two separate things end here, and the response keeps them apart:
+         *   - the LOCAL ATLAS session (the Valkey key), confirmed by the delete;
+         *   - the identity provider's grant and SSO session, which this route does not end itself.
+         *     It asks the provider to revoke the refresh token (best effort), and returns the
+         *     provider's end-session URL for the browser to follow. The provider SSO session ends
+         *     only if the browser follows it.
+         */
+        const cookie = sessionCookieFrom(request.headers.cookie, cookies.session);
+        if (!cookie || 'malformed' in cookie) {
+          // No usable session id: nothing can be revoked, and repeating this is harmless.
           clearSessionCookie(reply);
           return { data: { endSessionUrl: null }, meta: meta(request) };
         }
-        // A forged cross-site request must not be able to sign the user out either.
-        await checkCsrf(request, session.record);
-        await sessions.destroy(session.id);
-        clearSessionCookie(reply);
-        // End the provider-side session for this client even if the browser never follows the
-        // end-session redirect below. Best effort: the local session is already gone.
-        if (session.record.refreshToken) {
-          await oidc
-            .revoke(session.record.refreshToken)
-            .catch((error: unknown) =>
-              request.log.warn(
-                { error: { name: (error as Error).name } },
-                'refresh-token revocation at sign-out failed',
-              ),
-            );
+        const { id } = cookie;
+
+        let record: SessionRecord | undefined;
+        let readFailed = false;
+        try {
+          record = await sessions.read(id);
+        } catch (error) {
+          readFailed = true;
+          request.log.warn(
+            { error: { name: (error as Error).name } },
+            'sign-out could not read the session; deleting it anyway',
+          );
         }
+
+        // A forged cross-site request must not be able to sign the user out either.
+        if (record) {
+          await checkCsrf(request, record);
+        } else if (readFailed) {
+          // The session token cannot be compared, so require what a cross-site page cannot send:
+          // a permitted Origin (when present) and the custom CSRF header, which needs a CORS
+          // preflight that only permitted origins pass. SameSite=Lax already keeps the cookie
+          // off cross-site POSTs.
+          const origin = request.headers.origin;
+          const supplied = request.headers[csrfHeader];
+          if (
+            (origin && !allowedOrigins.has(origin)) ||
+            typeof supplied !== 'string' ||
+            !supplied
+          ) {
+            metrics.accessDenied.inc({ reason: 'csrf' });
+            throw new AtlasError('FORBIDDEN', {
+              detail: 'Request could not be verified. Reload the page and try again.',
+            });
+          }
+        }
+
+        clearSessionCookie(reply);
+        let deleted: boolean;
+        try {
+          deleted = await sessions.destroy(id, record);
+        } catch (error) {
+          if (!record && !readFailed) {
+            // The store answered that there is no session; nothing to revoke.
+            return { data: { endSessionUrl: null }, meta: meta(request) };
+          }
+          // Not revoked: never report success. Block the id on this instance and keep retrying
+          // the delete (pendingRevocations). Also revoke the provider grant where possible: then the
+          // stored session cannot be refreshed beyond its current access token.
+          const deferred =
+            pendingRevocations.has(id) ||
+            pendingRevocations.size < config.SESSION_PENDING_REVOCATION_MAX;
+          if (deferred) {
+            pendingRevocations.set(
+              id,
+              record?.absoluteExpiresAt ?? Date.now() + config.SESSION_ABSOLUTE_TIMEOUT_MS,
+            );
+          } else {
+            // Cannot remember this id: refuse every session at least as old (overflow guard).
+            overflow.cutoff = Math.max(overflow.cutoff, record?.authenticatedAt ?? Date.now());
+            overflow.until = Math.max(
+              overflow.until,
+              record?.absoluteExpiresAt ?? Date.now() + config.SESSION_ABSOLUTE_TIMEOUT_MS,
+            );
+          }
+          const grantRevocation = record
+            ? await revokeProviderGrant(request, record)
+            : 'not-attempted';
+          request.log.error(
+            {
+              error: { name: (error as Error).name, message: (error as Error).message },
+              deferredRevocation: deferred ? 'scheduled' : 'capacity-exceeded',
+              ...(deferred
+                ? {}
+                : { refusingSessionsUntil: new Date(overflow.until).toISOString() }),
+              providerGrantRevocation: grantRevocation,
+            },
+            deferred
+              ? 'sign-out failed: the local session could NOT be deleted; it is refused on this instance and the delete is retried'
+              : 'sign-out failed and the pending-revocation set is full: this instance now refuses every session as old as this one until it would have expired; the session is NOT revoked on other instances',
+          );
+          await recordAudit(request, {
+            actor: record
+              ? { type: 'user', id: record.userId, displayName: record.displayName }
+              : { type: 'anonymous', id: 'anonymous' },
+            action: 'auth.signed-out',
+            resource: { type: 'session', id: 'portal' },
+            outcome: 'failure',
+            metadata: {
+              reason: 'session-store-error',
+              localSession: deferred ? 'revocation-pending' : 'refused-locally',
+              'provider.grantRevocation': grantRevocation,
+              'provider.logout': 'not-issued',
+            },
+          });
+          throw new AtlasError('SERVICE_UNAVAILABLE', {
+            detail:
+              'Sign-out could not be confirmed. ATLAS will keep trying to end your session; until ' +
+              'then it may still be active. If this device is shared, close the browser.',
+          });
+        }
+
+        if (!record) {
+          // Nothing readable was stored (absent, or unreadable under this key), or the read
+          // failed but the delete succeeded: the local session is gone either way.
+          if (readFailed) {
+            await recordAudit(request, {
+              actor: { type: 'anonymous', id: 'anonymous' },
+              action: 'auth.signed-out',
+              resource: { type: 'session', id: 'portal' },
+              outcome: 'success',
+              metadata: {
+                localSession: deleted ? 'revoked' : 'absent',
+                'provider.grantRevocation': 'not-attempted',
+                'provider.logout': 'redirect-issued',
+              },
+            });
+            return { data: { endSessionUrl: oidc.endSessionUrl(null) }, meta: meta(request) };
+          }
+          return { data: { endSessionUrl: null }, meta: meta(request) };
+        }
+
+        const grantRevocation = await revokeProviderGrant(request, record);
         await recordAudit(request, {
-          actor: {
-            type: 'user',
-            id: session.record.userId,
-            displayName: session.record.displayName,
-          },
+          actor: { type: 'user', id: record.userId, displayName: record.displayName },
           action: 'auth.signed-out',
           resource: { type: 'session', id: 'portal' },
           outcome: 'success',
+          metadata: {
+            localSession: deleted ? 'revoked' : 'absent',
+            'provider.grantRevocation': grantRevocation,
+            'provider.logout': 'redirect-issued',
+          },
         });
         return {
-          data: { endSessionUrl: oidc.endSessionUrl(session.record.idToken) },
+          data: { endSessionUrl: oidc.endSessionUrl(record.idToken) },
           meta: meta(request),
         };
       },
@@ -672,7 +923,7 @@ export const definition = defineService({
           ...session.record,
           viewAs: { ...body.data, startedAt: Date.now() },
         };
-        await sessions.save(session.id, record);
+        await persistSession(session.id, record, reply);
         await recordAudit(request, {
           actor: { type: 'user', id: record.userId, displayName: record.displayName },
           tenantId: body.data.tenantId,
@@ -753,7 +1004,7 @@ export const definition = defineService({
             ...session.record,
             control: { tenantId: body.data.tenantId, startedAt: Date.now() },
           };
-          await sessions.save(session.id, record);
+          await persistSession(session.id, record, reply);
           session.record = record;
           await recordAudit(request, {
             actor: { type: 'user', id: record.userId, displayName: record.displayName },
