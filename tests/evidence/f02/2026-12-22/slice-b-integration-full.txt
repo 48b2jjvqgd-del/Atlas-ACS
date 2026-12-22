@@ -1,0 +1,14 @@
+$ vitest run --project integration
+
+ RUN  v5.1.0 /workspaces/atlas-f02-worktree
+
+(node:693722) DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+(node:704376) DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+
+ Test Files  24 passed | 3 skipped (27)
+      Tests  307 passed | 30 skipped (337)
+   Start at  01:20:20
+   Duration  199.82s (tests 91%, import 9%)
+

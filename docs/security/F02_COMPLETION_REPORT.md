@@ -5,6 +5,14 @@ Written for: the owner, who decides on closure, and the independent reviewer.
 **Date:** 16 December 2026, updated 21 December. **Branch:** `security/f02-tenant-isolation`, pushed. **Code:** `8a1a997`, then
 `8a541c0`; later commits hold only documents and evidence.
 
+## Update, 22 December 2026 (later)
+
+The owner decided C1 to C9 ([F02_OWNER_APPROVAL.md](F02_OWNER_APPROVAL.md), section H). The six commits are
+pushed (`a33c2f8`, CI run `50938153006` green), PR #38 is merged, and decisions D-16, D-17, D-19, D-20 and
+D-21 are recorded. Repository visibility (C9) is held because of the issues reported there. Slice B increment
+B1 is implemented in local commits, not pushed. **Status: TECHNICALLY COMPLETE for slice A, awaiting
+independent review. F-02 is not closed.** No independent review has taken place.
+
 ## Update, 22 December 2026
 
 This section supersedes the update of 21 December, which is kept below as the record of that date. The full

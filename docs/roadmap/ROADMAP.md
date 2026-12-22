@@ -42,6 +42,11 @@ has approved the F-02 design for dead-letter custody, replay, discard and break-
 it does not cover `issuer.outbox`, `identity.outbox` or `identity.user_account`, and entry condition
 1 stays open ("F-02 design status and proposed implementation sequence" below). **Stage 1B has not started.**
 
+_Update 22 December 2026:_ the owner approved slice A as the F-02 dead-letter baseline (D-21). Slice B is
+part of the same programme, and increment B1 (two-person replay and discard, retention) is implemented on
+the F-02 branch. F-02 stays open until an independent review confirms its requirements. Stage 1B has not
+started.
+
 | #   | Deliverable                                                                                                                                                                                                                                                                           | Acceptance evidence                                                                                            |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | 1   | **Keycloak OIDC authentication in the portal**: authorisation code + PKCE; secure session handling (backend-for-frontend or secure cookies); sign-out; MFA for platform administrators                                                                                                | E2E sign-in and sign-out against Keycloak; no tokens in browser storage                                        |

@@ -9,6 +9,22 @@ for the author, has done counts as that verification.
 
 Updated 21 December 2026 for `security/f02-tenant-isolation` at `23fae32` and the document commits after it.
 
+## Update, 22 December 2026 (later): pushed, PR #38 merged, slice B B1 added
+
+The six commits listed in the next section were pushed on the owner's authorisation (C1). The remote branch is at `a33c2f8`, and
+CI run `50938153006` passed all 8 jobs. PR #38 is merged into `main` (`b7baa4a`). Slice B increment B1 follows
+in local commits, **not yet pushed**. Please also review:
+
+- the migration `ops/20261222090000_custody-two-person-approval.sql`: the binding of decisions to the digest
+  (foreign key and `CHECK`), the trigger transition graph, the revalidation in `lock_approved_request` and
+  the execute functions, and the retention triggers. Can an executor, a superuser short of disabling
+  triggers, or the custody logins skip a step?
+- `services/custody-service/src/requests.ts`: whether the identity and `auth_time` passed to the database
+  can be trusted (residual R-01 in the design), and whether the refusals that are audited are the right ones;
+- the narrowing of AM-04 (canonical form for strings only), which needs your acceptance;
+- `infrastructure/monitoring/`: whether the alert rules match the metrics. The receivers have no destination
+  yet (owner decision B-2).
+
 ## Update, 22 December 2026
 
 Since `84a11b6` (the last pushed commit), six commits have been added, five of them with code. **They have

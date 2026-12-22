@@ -119,6 +119,14 @@ A replayed event is an ordinary delivery: if it was already applied, the idempot
 it; if it fails again, it goes through its retries back into the dead-letter queue, recoverable again,
 with the earlier failure in its history.
 
+**Two-person replay and discard (ADR-039 slice B, increment B1, 22 December 2026).** Where single-person
+replay is not listed (production always), a replay is a request: `POST /v1/dead-letters/requests` with
+`action: replay` or `discard`. A different person with `platform.dead-letters.approve` approves the exact
+digest. The requester or the approver then executes it, once, within 4 hours. Pending requests expire after
+24 hours. A discarded dead letter has state `discarded`: its payload is purged, its metadata and digest are
+kept, and it can never be replayed. Released payloads are purged after 30 days, and terminal metadata after
+400 days (D-2, D-3). Design: [F02_SLICE_B_DESIGN.md](../security/F02_SLICE_B_DESIGN.md).
+
 ## Supported deployment sequence (version 1 → version 2)
 
 Version 1 (Stage 1A before F-01): main `<service>.<name>` (quorum, at most once), delay queues

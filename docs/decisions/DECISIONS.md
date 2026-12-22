@@ -907,16 +907,60 @@ It is kept unchanged. Present state, on branch `security/f02-tenant-isolation` (
 | --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | 1   | **Restored to the design.** Migration `20261221090000_custody-replay-hardening` and `database/src/roles.ts`: the five custody `SECURITY DEFINER` functions are owned by NOLOGIN `atlas_ops_definer`, with no attributes and privileges only on `ops`. Tested (`dead-letter-custody`, `database-tenant-isolation`); mutation-checked. Residual: `atlas_migrator` is a member of the definer, so a compromised migration job can still read custody payloads, as for every schema. | Resolved                                       |
 | 2   | **Enforced in the database.** `request_dead_letter_replay` refuses with `DL403` unless `ops.allowed_approval_mode` lists `single-person`. `db:migrate` lists it only when `ATLAS_ENV` is explicitly development, test or simulation, and removes it for staging and production. Single-person replay is therefore impossible in production until slice B. Tested; mutation-checked.                                                                                              | Resolved for slice A; production needs slice B |
-| 3   | Unchanged. No service holds the broker administrator credential (`scripts/compose-secrets.test.mjs`).                                                                                                                                                                                                                                                                                                                                                                            | **Owner decision** (D-19, proposed)            |
+| 3   | Unchanged. No service holds the broker administrator credential (`scripts/compose-secrets.test.mjs`).                                                                                                                                                                                                                                                                                                                                                                            | **Approved by the owner** (D-19, 22 December)  |
 | 4   | **Procedure and preflight.** `docs/security/F02_LEGACY_DLQ_CUTOVER.md` and `messaging-topology preflight [--require-retired]`, read-only, exit 1 while version-1 queues hold messages. No production deployment has existed, so no production queue holds version-1 messages.                                                                                                                                                                                                    | Resolved                                       |
 | 5   | Unchanged. Retention (D-2, D-3) is slice B.                                                                                                                                                                                                                                                                                                                                                                                                                                      | Deferred to slice B; production blocker        |
 | 6   | **Counted in the database.** A release counts toward D-1's limit of 3 per lineage (subscription and payload digest), including releases whose outcome is unknown. The header is no longer trusted for the limit. Tested; mutation-checked.                                                                                                                                                                                                                                       | Resolved                                       |
-| 7   | Unchanged. Its permissions are platform-only, the gateway is its only caller, and issuer users receive `403` (`dead-letter-custody` tests).                                                                                                                                                                                                                                                                                                                                      | **Owner decision** (D-20, proposed)            |
+| 7   | Unchanged. Its permissions are platform-only, the gateway is its only caller, and issuer users receive `403` (`dead-letter-custody` tests).                                                                                                                                                                                                                                                                                                                                      | **Approved by the owner** (D-20, 22 December)  |
 
 Reason text with control characters is now refused by both the contract and the database.
 
+**Owner decisions on slice A (22 December 2026).** Each approval is subject to the documented technical
+justification, compensating controls and residual-risk assessment, as the owner required:
+
+- **D-19, deviation 3 (topology from broker definitions).** _Justification:_ a broker that loads its topology
+  at start needs no runtime configure permission, which is what D-10 protects. No service holds the
+  administrator credential (`scripts/compose-secrets.test.mjs`). _Compensating controls, required before
+  production:_ the administrator credential is kept outside service hosts and service environments, rotated,
+  and its use logged (PR-12). _Residual risk (Medium):_ whoever holds it can read any queue and change
+  permissions. This is accepted as an operator credential, under those controls.
+- **D-20, deviation 7 (custody-service holds both of its logins).** _Justification:_ it serves platform staff
+  only, api-gateway is its only caller (`security.calls`), and issuer users receive 403. A split would separate
+  two processes that serve the same data to the same people. _Compensating controls:_ every platform-wide
+  declaration is recorded and alerted on (`atlas_platform_scope_declared_total`), and slice B puts every
+  change behind a second person. _Residual risk (Low):_ a compromise of the process reaches custody data of
+  every owner, which is the service's purpose.
+- **D-21 (slice A as the F-02 baseline).** Approved: slice A satisfies the dead-letter part of Stage 1B entry
+  condition 1. Slice B is completed as part of the same programme and is mandatory for production. F-02 is
+  not closed until the independent review confirms its requirements.
+
 Not in slice A (slice B): two-person approval, request digests (RFC 8785), WebAuthn `hwk` for approvers,
 discard, retention, the offboarding decision record and break-glass retirement.
+
+#### Slice B, increment B1 (22 December 2026; authorised by the owner on 22 December)
+
+_Implemented, Tested by the author; not Independently verified._ Design:
+[F02_SLICE_B_DESIGN.md](../security/F02_SLICE_B_DESIGN.md). Migration
+`ops/20261222090000_custody-two-person-approval`.
+
+- **Two-person approval** of replay and discard. A request is bound to the SHA-256 of the RFC 8785 text of
+  what it does, and a `CHECK` ties the text to the columns (AM-05). A decision row can exist only for the
+  request's digest, and only for a person other than the requester (foreign key and `CHECK`). Execution
+  recomputes everything and is possible once.
+- **Windows (D-11).** 24 hours to decide, then 4 hours to execute. An expired request is closed by a sweep,
+  with an audit event.
+- **Approver authentication (D-6).** `auth_time` from the verified token must be within the freshness limit.
+  Production requires `hwk`. The limit itself is open owner decision B-1, so production refuses approvals
+  until it is recorded.
+- **Discard (D-7).** The payload is purged, the metadata and digest are kept, and a discarded record has no exit.
+- **Retention (D-2, D-3).** Triggers refuse any earlier deletion, even by a superuser who does not first
+  disable them.
+- **Monitoring.** Custody metrics, ten alert rules, and routing with receivers that have no destination
+  (owner decision B-2). Alerting is not operational.
+
+Not yet (increment B2): the offboarding decision record and break-glass retirement (AM-18), the crash matrix
+(AM-07), the 1,000-iteration race (AM-06) and the `pg_rewrite` catalogue test (AM-15). No gate is claimed as
+passed: each needs independent review, and several need the ninth-pass definitions in the repository (B-4).
 
 ### ADR-040 View as issuer (read-only, narrowed) and take control for platform users — _Proposed_
 
@@ -1094,7 +1138,14 @@ issuer-service also no longer receives a broker or cache credential.
 **Costs.** Three more logins, one more process to run, and migrations that must be deployed and rolled
 back with the application (MIGRATION_STRATEGY).
 
-### ADR-043 Issuer invitations do not disclose whether an account exists — _Proposed (revised)_
+### ADR-043 Issuer invitations do not disclose whether an account exists — _Approved (22 December 2026)_
+
+**Owner approval (22 December 2026, decision C2).** The owner approved this ADR as revised, on condition that
+the correction of 22 December below is supported by the facts and does not change the agreed architecture.
+It is supported by `infrastructure/docker/rabbitmq/service-users.txt`, which gives each service a broker
+user that can read only its own queues, and it changes nothing in the decision. The residual risk of shared-member
+inference is accepted for development only. Before production, account status becomes a platform-only
+operation (`PRODUCTION_READINESS.md`). The status text below is kept as the record of 15 December.
 
 **Status (15 December 2026).** The owner rejected the first version, which relied on a minimum response
 time of 1.5 s. This revision replaces it with an asynchronous workflow. _Implemented, Tested. Outstanding:
