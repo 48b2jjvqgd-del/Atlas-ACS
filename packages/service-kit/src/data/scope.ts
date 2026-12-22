@@ -93,6 +93,9 @@ export const platformReasons = [
   'dead-letter.ingest',
   'dead-letter.platform-read',
   'dead-letter.platform-replay',
+  'dead-letter.request-sweep',
+  'dead-letter.retention',
+  'dead-letter.platform-request',
 ] as const;
 export type PlatformReason = (typeof platformReasons)[number];
 
@@ -110,6 +113,8 @@ export const routinePlatformReasons: ReadonlySet<PlatformReason> = new Set<Platf
   'invitation.due-scan',
   'audit.append',
   'dead-letter.ingest',
+  'dead-letter.request-sweep',
+  'dead-letter.retention',
 ]);
 
 type PlatformScopeObserver = (event: { reason: PlatformReason; schema: string }) => void;

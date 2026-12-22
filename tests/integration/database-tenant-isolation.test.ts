@@ -933,6 +933,9 @@ const dataTables: Record<string, Isolation> = {
   'ops.outbox': 'outbox',
   // Whether one person may replay (ADR-039): no service login has any privilege; migrator only.
   'ops.allowed_approval_mode': 'privileged',
+  'ops.privileged_request': 'tenant',
+  'ops.privileged_decision': 'tenant',
+  'ops.approval_policy': 'privileged',
 };
 const foundationTables: Record<string, Isolation> = {
   tenant_context: 'context',
@@ -1100,6 +1103,15 @@ describe('isolation catalogue', () => {
         'ops.ingest_dead_letter',
         'ops.list_dead_letters',
         'ops.request_dead_letter_replay',
+        'ops.apply_custody_retention',
+        'ops.cancel_privileged_request',
+        'ops.create_privileged_request',
+        'ops.decide_privileged_request',
+        'ops.due_privileged_requests',
+        'ops.execute_discard_request',
+        'ops.execute_replay_request',
+        'ops.expire_privileged_request',
+        'ops.list_privileged_requests',
       ].sort(),
     );
     for (const fn of definers.rows) {
@@ -1113,6 +1125,15 @@ describe('isolation catalogue', () => {
         'ops.ingest_dead_letter',
         'ops.list_dead_letters',
         'ops.request_dead_letter_replay',
+        'ops.apply_custody_retention',
+        'ops.cancel_privileged_request',
+        'ops.create_privileged_request',
+        'ops.decide_privileged_request',
+        'ops.due_privileged_requests',
+        'ops.execute_discard_request',
+        'ops.execute_replay_request',
+        'ops.expire_privileged_request',
+        'ops.list_privileged_requests',
       ];
       expect(fn.owner, `${fn.name} owner`).toBe(
         custody.includes(fn.name) ? 'atlas_ops_definer' : 'atlas_migrator',
@@ -1410,6 +1431,9 @@ describe('platform-wide scope is a separate, catalogued, audited capability (D-9
         ['dead-letter.ingest', true],
         ['dead-letter.platform-read', false],
         ['dead-letter.platform-replay', false],
+        ['dead-letter.platform-request', false],
+        ['dead-letter.request-sweep', true],
+        ['dead-letter.retention', true],
         ['denial.platform-chain', true],
         ['outbox.relay', true],
       ],

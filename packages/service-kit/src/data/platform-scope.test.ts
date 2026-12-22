@@ -110,6 +110,12 @@ const declared: Record<
     register: ['P11'],
     why: 'replay of dead letters of no issuer; an issuer’s are replayed in its own scope',
   },
+  'services/custody-service/src/requests.ts': {
+    tokens: { inPlatformScope: 3 },
+    reasons: ['dead-letter.platform-request', 'dead-letter.request-sweep', 'dead-letter.retention'],
+    register: ['P12', 'P13', 'P14'],
+    why: 'slice B: expiry sweep ids, retention, and requests on dead letters that belong to no issuer',
+  },
   'database/src/roles.ts': {
     tokens: { beginPlatform: 3 },
     reasons: [],

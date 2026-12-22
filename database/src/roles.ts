@@ -39,19 +39,44 @@ export const opsDefinerFunctions = [
   'dead_letter_summary()',
   'request_dead_letter_replay(uuid, uuid, uuid[], text, text, jsonb[], text)',
   'finish_dead_letter_replay(uuid, uuid, uuid, boolean)',
+  // Slice B (two-person approval, discard, retention).
+  'create_privileged_request(uuid, text, uuid, uuid[], text, text, jsonb, text)',
+  'decide_privileged_request(uuid, uuid, text, text, bytea, timestamptz, text[], text, jsonb, text)',
+  'cancel_privileged_request(uuid, uuid, text, jsonb, text)',
+  'execute_replay_request(uuid, uuid, text, jsonb[], text)',
+  'execute_discard_request(uuid, uuid, text, jsonb[], text)',
+  'due_privileged_requests(integer)',
+  'expire_privileged_request(uuid, uuid, jsonb, text)',
+  'list_privileged_requests(uuid, text, integer)',
+  'apply_custody_retention(integer)',
 ] as const;
 
 /** Exactly what those functions need, and all atlas_ops_definer holds. */
 const opsDefinerTablePrivileges: Readonly<Record<string, string>> = {
-  dead_letter: 'SELECT, INSERT, UPDATE',
-  dead_letter_replay: 'SELECT, INSERT, UPDATE',
+  // DELETE only for retention (D-3); triggers refuse it before 400 days or in a non-terminal state.
+  dead_letter: 'SELECT, INSERT, UPDATE, DELETE',
+  dead_letter_replay: 'SELECT, INSERT, UPDATE, DELETE',
+  privileged_request: 'SELECT, INSERT, UPDATE, DELETE',
+  privileged_decision: 'SELECT, INSERT, DELETE',
   outbox: 'INSERT',
   allowed_approval_mode: 'SELECT',
+  approval_policy: 'SELECT',
 };
 const opsDefinerHelpers = [
   'tenant_context_all()',
   'tenant_context_ids()',
   'assert_custody_context(uuid)',
+  'jcs_string(text)',
+  'uuids_sorted_distinct(uuid[])',
+  'privileged_request_canonical(text, uuid, uuid[], bytea[], text, uuid, text)',
+  'assert_custody_audit_event(jsonb, uuid, text, text, text, text, text, text)',
+  'dead_letter_replayable(uuid)',
+  'assert_operator(text)',
+  'lock_approved_request(uuid, uuid, text, text)',
+  'guard_privileged_request()',
+  'guard_privileged_decision()',
+  'guard_dead_letter()',
+  'guard_dead_letter_replay()',
 ];
 
 export type PrivilegeProfile = 'read-write' | 'append-only';
@@ -130,6 +155,10 @@ export const restrictedTables: Readonly<Record<string, Readonly<Record<string, s
     outbox: 'INSERT',
     // Whether one person may replay (ADR-039). Only the migration runner writes it.
     allowed_approval_mode: null,
+    // Slice B: requests and decisions are reached only through functions; the policy only by the runner.
+    privileged_request: null,
+    privileged_decision: null,
+    approval_policy: null,
   },
 };
 

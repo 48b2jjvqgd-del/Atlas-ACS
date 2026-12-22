@@ -589,9 +589,13 @@ describe('custody in the database (A2)', () => {
       Object.fromEntries(tables.filter((t) => t.privileges).map((t) => [t.table, t.privileges])),
     ).toEqual({
       allowed_approval_mode: 'SELECT',
-      dead_letter: 'SELECT,INSERT,UPDATE',
-      dead_letter_replay: 'SELECT,INSERT,UPDATE',
+      approval_policy: 'SELECT',
+      // DELETE for retention only (slice B); triggers refuse it before 400 days.
+      dead_letter: 'SELECT,INSERT,UPDATE,DELETE',
+      dead_letter_replay: 'SELECT,INSERT,UPDATE,DELETE',
       outbox: 'INSERT',
+      privileged_decision: 'SELECT,INSERT,DELETE',
+      privileged_request: 'SELECT,INSERT,UPDATE,DELETE',
     });
   });
 
@@ -986,7 +990,7 @@ describe('replay (A4)', () => {
     try {
       const response = await replay(A, [letter.id]);
       expect(response.statusCode).toBe(403);
-      expect(response.body).toMatch(/two-person approval/);
+      expect(response.body).toMatch(/second person to approve/);
       expect((await list(A)).find((l) => l.id === letter.id)).toMatchObject({ state: 'held' });
       // An unset ATLAS_ENV changes nothing: it does not re-enable replay.
       expect(
@@ -1059,7 +1063,12 @@ describe('going back', () => {
     await custody.stop();
     const down = () =>
       migrate({ databaseUrl: db.migratorUrl, direction: 'down', owner: 'ops', count: 1 });
-    // The replay hardening goes back first, and freely: it holds no message.
+    // Slice B goes back first, and freely while it holds no request or discard; then the replay
+    // hardening, which holds no message.
+    await down();
+    expect(await admin("SELECT to_regclass('ops.privileged_request')::text AS name")).toEqual([
+      { name: null },
+    ]);
     await down();
     expect(await admin("SELECT to_regclass('ops.allowed_approval_mode')::text AS name")).toEqual([
       { name: null },

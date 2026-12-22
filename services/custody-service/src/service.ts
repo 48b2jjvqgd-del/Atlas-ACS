@@ -1,13 +1,24 @@
 import {
+  authorizer,
+  createPrivilegedRequestSchema,
   deadLetterQuerySchema,
+  decidePrivilegedRequestSchema,
+  privilegedRequestOwnerSchema,
+  privilegedRequestQuerySchema,
   replayDeadLettersRequestSchema,
+  type CreatePrivilegedRequest,
+  type DecidePrivilegedRequest,
+  type PrivilegedRequestOwner,
+  type PrivilegedRequestQuery,
   type DeadLetter,
   type DeadLetterOwner,
   type DeadLetterQuery,
   type DeadLetterSummary,
   type ReplayDeadLettersRequest,
 } from '@atlas/contracts';
-import { positiveIntSchema } from '@atlas/schemas';
+import { createCustodyMetrics } from '@atlas/observability';
+import { positiveIntSchema, uuidSchema, z } from '@atlas/schemas';
+import { AtlasError } from '@atlas/shared';
 import {
   accessDeniedEntry,
   actorOf,
@@ -24,6 +35,16 @@ import type { FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import { DeadLetterIngest } from './ingest.js';
 import { replayDeadLetters } from './replay.js';
+import {
+  applyRetention,
+  cancelRequest,
+  createRequest,
+  decideRequest,
+  executeRequest,
+  expireDueRequests,
+  listRequests,
+  type CustodyDeps,
+} from './requests.js';
 
 /**
  * Custody Service (ADR-039, slice A).
@@ -50,6 +71,10 @@ export const definition = defineService({
   dependencies: ['postgres', 'rabbitmq'],
   configShape: {
     OUTBOX_RELAY_INTERVAL_MS: positiveIntSchema.default(250),
+    /** Expiry sweep of privileged requests (D-11 windows). */
+    CUSTODY_REQUEST_SWEEP_INTERVAL_MS: positiveIntSchema.default(60_000),
+    /** Retention (D-2, D-3). */
+    CUSTODY_RETENTION_INTERVAL_MS: positiveIntSchema.default(3_600_000),
   },
   security: {
     verifyTokens: true,
@@ -66,6 +91,8 @@ export const definition = defineService({
     const pool = context.infrastructure.postgres!.pool;
     const connector = context.infrastructure.rabbitmq!;
     const { logger } = context;
+    const custodyMetrics = createCustodyMetrics(context.metrics.registry);
+    const deps: CustodyDeps = { pool, connector, logger, custodyMetrics, audit };
 
     const relay = new OutboxRelay({
       pool,
@@ -91,6 +118,28 @@ export const definition = defineService({
     context.onShutdown(async () => {
       await Promise.all(ingests.map((ingest) => ingest.stop()));
     });
+
+    // ---------------------------------------------------------------- sweeps (slice B)
+    const sweep = (name: string, intervalMs: number, work: () => Promise<unknown>) => {
+      let running = false;
+      const timer = setInterval(() => {
+        if (running) return;
+        running = true;
+        work()
+          .catch((error: unknown) =>
+            logger.error({ sweep: name, error: { name: (error as Error).name } }, 'sweep failed'),
+          )
+          .finally(() => {
+            running = false;
+          });
+      }, intervalMs);
+      timer.unref();
+      context.onShutdown(async () => clearInterval(timer));
+    };
+    sweep('request-expiry', context.config.CUSTODY_REQUEST_SWEEP_INTERVAL_MS, () =>
+      expireDueRequests(deps),
+    );
+    sweep('retention', context.config.CUSTODY_RETENTION_INTERVAL_MS, () => applyRetention(deps));
 
     // ---------------------------------------------------------------- reading
     app.get(
@@ -178,7 +227,7 @@ export const definition = defineService({
         const body = request.body as ReplayDeadLettersRequest;
         const { userId, displayName } = request.principal!;
         const data = await replayDeadLetters(
-          { pool, connector, logger },
+          { pool, connector, logger, custodyMetrics },
           {
             tenantId: tenantOf(body.owner),
             ids: body.ids,
@@ -187,6 +236,106 @@ export const definition = defineService({
             correlationId: request.correlationId,
           },
         );
+        return { data, meta: meta(request) };
+      },
+    );
+
+    // ---------------------------------------------------------------- two-person requests (slice B)
+    const contextOf = (request: FastifyRequest, owner: PrivilegedRequestOwner['owner']) => ({
+      tenantId: tenantOf(owner),
+      operator: { id: request.principal!.userId, displayName: request.principal!.displayName },
+      correlationId: request.correlationId,
+    });
+    const idParams = z.object({ id: uuidSchema });
+
+    app.get(
+      '/v1/dead-letters/requests',
+      {
+        schema: { querystring: privilegedRequestQuerySchema },
+        config: { access: { kind: 'user', permission: 'platform.dead-letters.read' } },
+      },
+      async (request) => {
+        const query = request.query as PrivilegedRequestQuery;
+        const data = await listRequests(
+          deps,
+          contextOf(request, query.owner),
+          query.state,
+          query.limit,
+        );
+        return { data, meta: meta(request) };
+      },
+    );
+
+    app.post(
+      '/v1/dead-letters/requests',
+      {
+        schema: { body: createPrivilegedRequestSchema },
+        config: { access: { kind: 'user', permission: 'platform.dead-letters.read' } },
+      },
+      async (request, reply) => {
+        const body = request.body as CreatePrivilegedRequest;
+        const needed =
+          body.action === 'replay'
+            ? 'platform.dead-letters.replay'
+            : 'platform.dead-letters.discard';
+        if (!authorizer(request.principal!).can(needed)) {
+          throw new AtlasError('FORBIDDEN', { detail: `This needs ${needed}` });
+        }
+        const data = await createRequest(deps, contextOf(request, body.owner), body);
+        return reply.status(201).send({ data, meta: meta(request) });
+      },
+    );
+
+    app.post(
+      '/v1/dead-letters/requests/:id/decision',
+      {
+        schema: { params: idParams, body: decidePrivilegedRequestSchema },
+        config: { access: { kind: 'user', permission: 'platform.dead-letters.approve' } },
+      },
+      async (request) => {
+        const { id } = request.params as { id: string };
+        const body = request.body as DecidePrivilegedRequest;
+        const data = await decideRequest(deps, contextOf(request, body.owner), id, body, {
+          authTime: request.user?.authTime,
+          amr: request.user?.amr ?? [],
+        });
+        return { data, meta: meta(request) };
+      },
+    );
+
+    app.post(
+      '/v1/dead-letters/requests/:id/cancellation',
+      {
+        schema: { params: idParams, body: privilegedRequestOwnerSchema },
+        config: { access: { kind: 'user', permission: 'platform.dead-letters.read' } },
+      },
+      async (request) => {
+        const { id } = request.params as { id: string };
+        const body = request.body as PrivilegedRequestOwner;
+        const data = await cancelRequest(deps, contextOf(request, body.owner), id);
+        return { data, meta: meta(request) };
+      },
+    );
+
+    app.post(
+      '/v1/dead-letters/requests/:id/execution',
+      {
+        schema: { params: idParams, body: privilegedRequestOwnerSchema },
+        config: { access: { kind: 'user', permission: 'platform.dead-letters.read' } },
+      },
+      async (request) => {
+        const { id } = request.params as { id: string };
+        const body = request.body as PrivilegedRequestOwner;
+        const can = authorizer(request.principal!);
+        // The database also requires the requester or the approver; either holds one of these.
+        if (
+          !can.can('platform.dead-letters.approve') &&
+          !can.can('platform.dead-letters.replay') &&
+          !can.can('platform.dead-letters.discard')
+        ) {
+          throw new AtlasError('FORBIDDEN', { detail: 'This needs a dead-letter permission' });
+        }
+        const data = await executeRequest(deps, contextOf(request, body.owner), id);
         return { data, meta: meta(request) };
       },
     );
@@ -220,6 +369,8 @@ interface DeadLetterRow {
   held_at: Date;
   replaying_since: Date | null;
   replayed_at: Date | null;
+  discarded_at: Date | null;
+  payload_purged: boolean;
 }
 
 function toDeadLetter(row: DeadLetterRow): DeadLetter {
@@ -240,5 +391,7 @@ function toDeadLetter(row: DeadLetterRow): DeadLetter {
     heldAt: row.held_at.toISOString(),
     replayingSince: iso(row.replaying_since),
     replayedAt: iso(row.replayed_at),
+    discardedAt: iso(row.discarded_at),
+    payloadPurged: row.payload_purged,
   };
 }

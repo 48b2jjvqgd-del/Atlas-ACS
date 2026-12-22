@@ -141,6 +141,17 @@ export const permissionCatalog = {
     scopes: platformOnly,
     category: 'Platform',
   },
+  'platform.dead-letters.discard': {
+    description:
+      'Request that undeliverable messages be discarded (needs a second person to approve)',
+    scopes: platformOnly,
+    category: 'Platform',
+  },
+  'platform.dead-letters.approve': {
+    description: "Approve or reject another person's replay or discard request",
+    scopes: platformOnly,
+    category: 'Platform',
+  },
   'platform.integrations.read': {
     description: 'View scheme integration configuration',
     scopes: platformOnly,

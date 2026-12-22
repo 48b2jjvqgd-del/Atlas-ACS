@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { activityRecordedV1, type ReplayDeadLettersResult } from '@atlas/contracts';
-import { injectTraceContext, type Logger } from '@atlas/observability';
+import { injectTraceContext, type CustodyMetrics, type Logger } from '@atlas/observability';
 import {
   buildEnvelope,
   inPlatformScope,
   inScope,
   PRODUCER_HEADER,
+  type PlatformReason,
   productionSubscriptions,
   publishConfirmed,
   replayHeaders,
@@ -35,7 +36,7 @@ export interface ReplayRequest {
   correlationId: string;
 }
 
-interface Released {
+export interface Released {
   id: string;
   subscription: string;
   payload: Buffer;
@@ -45,19 +46,22 @@ interface Released {
 }
 
 export async function replayDeadLetters(
-  deps: { pool: pg.Pool; connector: RabbitMqConnector; logger: Logger },
+  deps: {
+    pool: pg.Pool;
+    connector: RabbitMqConnector;
+    logger: Logger;
+    custodyMetrics?: CustodyMetrics;
+  },
   request: ReplayRequest,
 ): Promise<ReplayDeadLettersResult> {
   const { tenantId, operator, correlationId } = request;
   const requestId = randomUUID();
-  const inOwnersScope = <T>(work: (client: pg.PoolClient) => Promise<T>) =>
-    tenantId
-      ? inScope(deps.pool, { kind: 'tenant', tenantIds: [tenantId] }, work)
-      : inPlatformScope(
-          deps.pool,
-          { reason: 'dead-letter.platform-replay', correlationId, actor: operator.id },
-          work,
-        );
+  const inOwnersScope = ownerScope(deps.pool, {
+    tenantId,
+    correlationId,
+    actor: operator.id,
+    reason: 'dead-letter.platform-replay',
+  });
 
   const events = request.ids.map((id) =>
     buildEnvelope(
@@ -93,10 +97,11 @@ export async function replayDeadLetters(
     // Which of them, and whether it exists for someone else, is not said.
     if (code === 'DL404') throw new AtlasError('NOT_FOUND');
     if (code === 'DL403') {
+      deps.custodyMetrics?.refusals.inc({ action: 'replay', reason: 'single-person' });
       // ADR-039: this deployment does not list single-person replay (slice B: two people).
       throw new AtlasError('FORBIDDEN', {
         detail:
-          'Replay by one person is not permitted in this deployment; it needs two-person approval, which is not available yet',
+          'Replay by one person is not permitted in this deployment; request it at /v1/dead-letters/requests for a second person to approve',
       });
     }
     if (code === 'DL409') {
@@ -108,8 +113,25 @@ export async function replayDeadLetters(
     throw error;
   });
 
+  return publishReleased(deps, { requestId, released: released.rows, inOwnersScope, tenantId });
+}
+
+/**
+ * Publishes released dead letters and records each outcome (shared by single-person replay and by
+ * an approved two-person request, whose id is the replay request id).
+ */
+export async function publishReleased(
+  deps: { connector: RabbitMqConnector; logger: Logger; custodyMetrics?: CustodyMetrics },
+  options: {
+    requestId: string;
+    tenantId: string | null;
+    released: readonly Released[];
+    inOwnersScope: <T>(work: (client: pg.PoolClient) => Promise<T>) => Promise<T>;
+  },
+): Promise<ReplayDeadLettersResult> {
+  const { requestId, tenantId, inOwnersScope } = options;
   const result: ReplayDeadLettersResult = { requestId, replayed: [], returned: [], unknown: [] };
-  for (const letter of released.rows) {
+  for (const letter of options.released) {
     let published: boolean;
     try {
       await publish(deps.connector, letter);
@@ -122,6 +144,7 @@ export async function replayDeadLetters(
       if (!(error instanceof UnroutableMessageError)) {
         // The broker may or may not have it. Say so, rather than guess.
         result.unknown.push(letter.id);
+        deps.custodyMetrics?.replayOutcomes.inc({ outcome: 'unknown' });
         continue;
       }
       published = false;
@@ -136,15 +159,37 @@ export async function replayDeadLetters(
         ]),
       );
       (published ? result.replayed : result.returned).push(letter.id);
+      deps.custodyMetrics?.replayOutcomes.inc({ outcome: published ? 'replayed' : 'returned' });
     } catch (error) {
       deps.logger.error(
         { deadLetterId: letter.id, requestId, error: { code: (error as { code?: string }).code } },
         'outcome of a replay could not be recorded',
       );
       result.unknown.push(letter.id);
+      deps.custodyMetrics?.replayOutcomes.inc({ outcome: 'unknown' });
     }
   }
   return result;
+}
+
+/** The database scope of one owner: that issuer alone, or the platform for a recorded reason. */
+export function ownerScope(
+  pool: pg.Pool,
+  options: {
+    tenantId: string | null;
+    correlationId: string;
+    actor: string;
+    reason: PlatformReason;
+  },
+) {
+  return <T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> =>
+    options.tenantId
+      ? inScope(pool, { kind: 'tenant', tenantIds: [options.tenantId] }, work)
+      : inPlatformScope(
+          pool,
+          { reason: options.reason, correlationId: options.correlationId, actor: options.actor },
+          work,
+        );
 }
 
 async function publish(connector: RabbitMqConnector, letter: Released): Promise<void> {

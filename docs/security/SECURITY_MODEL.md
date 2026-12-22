@@ -263,6 +263,9 @@ one row per declaration.
 | P9  | `dead-letter.ingest`               | ops                          | yes     | `services/custody-service/src/ingest.ts`                      | A dead-letter queue holds messages of every issuer; each is stored for its owner (ADR-039)                                                                                                                                                                                                                  |
 | P10 | `dead-letter.platform-read`        | ops                          | no      | `services/custody-service/src/service.ts`                     | Counts per owner, and the list of dead letters that belong to no issuer. An issuer's are listed in its own tenant scope; platform-wide scope is refused for them                                                                                                                                            |
 | P11 | `dead-letter.platform-replay`      | ops                          | no      | `services/custody-service/src/replay.ts`                      | Dead letters of the platform belong to no issuer. An issuer's are replayed in its own tenant scope; platform-wide scope is refused for them                                                                                                                                                                 |
+| P12 | `dead-letter.request-sweep`        | ops                          | yes     | `services/custody-service/src/requests.ts`                    | Finds the ids of privileged dead-letter requests whose window has passed, for every owner. Each is then closed in its owner's own scope, with an audit event                                                                                                                                                |
+| P13 | `dead-letter.retention`            | ops                          | yes     | `services/custody-service/src/requests.ts`                    | Retention (D-2, D-3) reaches every owner's custody rows. The function purges or deletes only what its time has come for, in terminal states only, and triggers refuse anything younger                                                                                                                      |
+| P14 | `dead-letter.platform-request`     | ops                          | no      | `services/custody-service/src/requests.ts`                    | Requests, decisions, cancellations and executions on dead letters that belong to no issuer (including unattributable ones). An issuer's are handled in its own tenant scope                                                                                                                                 |
 
 **What is recorded.** `<schema>.platform_access_log` holds the database login, application name,
 backend, transaction id, reason, correlation id, actor, tenant (if any), first and last time, and a
@@ -472,6 +475,16 @@ tracked under production hardening; R-02 (one person, two accounts) → AM-14 pl
 R-03 → AM-07, AM-10; R-04 → AM-19; R-05 → AM-20; R-06 → AM-22; R-07 → AM-18; R-08 → AM-11, AM-21;
 R-09, R-10 → AM-15; R-11 → AM-04; R-12 → AM-13. Assumptions: A-1 → AM-14; A-2, A-3 → AM-16;
 A-4 → AM-10; A-5 (the reviewed eighth-pass text) → reviewer sign-off.
+
+**Slice B increment B1 against these gates (22 December 2026).** Increment B1 implements AM-05, and
+implements AM-03 and AM-13 for replay and discard, in migration
+`ops/20261222090000_custody-two-person-approval`, with tests in
+`tests/integration/dead-letter-approval.test.ts`. AM-04 is narrowed: the canonical form covers only the
+shapes slice B produces (strings and arrays of strings, no numbers), and is checked against the
+reference's output in the tests. That is not the vector-and-oracle gate above, and the narrowing needs the
+reviewer's acceptance ([F02_SLICE_B_DESIGN.md](F02_SLICE_B_DESIGN.md)). AM-14 needs the freshness limit,
+which is open owner decision B-1. AM-06, AM-07, AM-15, AM-18 and AM-22 belong to increment B2. **No gate is
+recorded as passed** until it has been independently reviewed against the ninth-pass definitions.
 
 ### The remaining boundary, precisely
 
@@ -690,6 +703,9 @@ cannot know which tenants they belong to.
 - **Dead letters are isolated by ADR-039 slice A** ([status](F02_DEAD_LETTER_CUSTODY.md)), not yet
   independently verified. Replay is by one person (two-person approval is slice B), so it is not fit
   for production.
+  _Update 22 December 2026:_ slice B increment B1 adds two-person replay and discard, retention and
+  discard on the branch (not pushed, not reviewed). Slice B is not complete: see
+  [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md).
 - **F-02 tenant isolation is not independently verified.** Until the remediation is merged, `main` has
   no RLS on `issuer.outbox`, `identity.outbox` and `identity.user_account`.
 - **Shared users are visible as shared (D-15 residual).** An issuer administrator who tries to disable

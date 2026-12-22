@@ -26,7 +26,14 @@ export interface TestIssuer {
   ): Promise<string>;
   userToken(
     subject: string,
-    options?: { amr?: string[]; expiresIn?: string | number; azp?: string; audience?: string },
+    options?: {
+      amr?: string[];
+      expiresIn?: string | number;
+      azp?: string;
+      audience?: string;
+      /** Seconds since the epoch; defaults to now (a fresh sign-in). Null leaves the claim out. */
+      authTime?: number | null;
+    },
   ): Promise<string>;
   /** Signed by a different key: fails signature verification. */
   forgedToken(subject: string): Promise<string>;
@@ -71,6 +78,9 @@ export async function createTestIssuer(): Promise<TestIssuer> {
           aud: options.audience ?? USER_TOKEN_AUDIENCE,
           azp: options.azp ?? PORTAL_CLIENT_ID,
           amr: options.amr ?? ['pwd'],
+          ...(options.authTime === null
+            ? {}
+            : { auth_time: options.authTime ?? Math.floor(Date.now() / 1000) }),
           email: `${subject}@example.test`,
           sid: 'test-session',
         },
