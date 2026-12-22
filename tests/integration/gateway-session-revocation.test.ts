@@ -812,11 +812,16 @@ describe.skipIf(!DEDICATED)('VK-4: sign-out session revocation (dedicated Valkey
 
   it('an active session still slides its idle expiry', async () => {
     const { id } = await freshSession();
-    const before = await admin.pttl(storageKey(id));
+    const full = await admin.pttl(storageKey(id));
+    // The test clock does not move Valkey's clock, so a rewrite sets the same full idle TTL
+    // as the first write did, and comparing the two raced on the millisecond (CI run
+    // 50945235939). Shorten the stored TTL instead: only a rewrite can lengthen it again.
+    const shortened = 60_000;
+    await admin.pexpire(storageKey(id), shortened);
     advanceClock(61_000);
     expect((await getSession(id)).statusCode).toBe(200);
-    // Written with an expiry 61 s later than before, so its TTL is (much) longer than the
-    // remaining TTL of the original write would be.
-    expect(await admin.pttl(storageKey(id))).toBeGreaterThan(before);
+    const after = await admin.pttl(storageKey(id));
+    expect(after).toBeGreaterThan(shortened);
+    expect(after).toBeGreaterThan(full - 5_000);
   });
 });
