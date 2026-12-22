@@ -75,7 +75,13 @@ export const replayDeadLettersRequestSchema = z.object({
     .min(1)
     .max(50)
     .refine((ids) => new Set(ids).size === ids.length, 'Each dead letter may be named once'),
-  reason: z.string().trim().min(10).max(500),
+  // Copied into logs and the audit trail: no control characters (the database refuses them too).
+  reason: z
+    .string()
+    .trim()
+    .min(10)
+    .max(500)
+    .regex(/^\P{Cc}*$/u, 'The reason must not contain control characters'),
 });
 export type ReplayDeadLettersRequest = z.infer<typeof replayDeadLettersRequestSchema>;
 

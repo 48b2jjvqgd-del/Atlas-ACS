@@ -14,7 +14,7 @@ import {
   type ServiceName,
 } from '@atlas/contracts';
 import { definition as custodyService } from '@atlas/custody-service/service';
-import { migrate } from '@atlas/database';
+import { migrate, recordApprovalMode } from '@atlas/database';
 import { createLogger } from '@atlas/observability';
 import {
   buildEnvelope,
@@ -261,6 +261,10 @@ beforeAll(async () => {
 
   db = await createTestDatabase('custody');
   cleanup.push(() => db.drop());
+  // As the migration runner does for ATLAS_ENV=test: single-person replay is listed (ADR-039).
+  expect(
+    await recordApprovalMode({ databaseUrl: db.migratorUrl, environment: 'test', explicit: true }),
+  ).toBe('listed');
   tokens = await createTestIssuer();
   custody = await startCustody();
   cleanup.push(() => custody.stop());
@@ -507,6 +511,87 @@ describe('custody in the database (A2)', () => {
     // The owner itself, without a context, sees nothing.
     await withClient(db.migratorUrl, async (client) => {
       expect((await client.query('SELECT 1 FROM ops.dead_letter')).rowCount).toBe(0);
+    });
+  });
+
+  it('lets neither login read or change whether one person may replay', async () => {
+    for (const login of [ordinary, platform])
+      await login(async (client) => {
+        for (const sql of [
+          'SELECT * FROM ops.allowed_approval_mode',
+          'DELETE FROM ops.allowed_approval_mode',
+          "INSERT INTO ops.allowed_approval_mode (mode, recorded_by) VALUES ('single-person', 'x')",
+          'TRUNCATE ops.allowed_approval_mode',
+        ])
+          await expect(client.query(sql), sql).rejects.toThrow(/permission denied/);
+      });
+  });
+
+  it('runs the custody functions as a NOLOGIN owner that can reach nothing outside ops', async () => {
+    const owners = await admin<{ name: string; owner: string }>(
+      `SELECT p.proname AS name, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p
+        WHERE p.pronamespace = 'ops'::regnamespace AND p.prosecdef
+          AND p.proname LIKE '%dead_letter%' ORDER BY 1`,
+    );
+    expect(owners).toHaveLength(5);
+    for (const { name, owner } of owners) expect(owner, name).toBe('atlas_ops_definer');
+    const [role] = await admin<{ login: boolean; bypass: boolean; superuser: boolean }>(
+      `SELECT rolcanlogin AS login, rolbypassrls AS bypass, rolsuper AS superuser
+         FROM pg_roles WHERE rolname = 'atlas_ops_definer'`,
+    );
+    expect(role).toEqual({ login: false, bypass: false, superuser: false });
+    // Only the migrator is a member; neither custody login can become it.
+    const members = await admin<{ member: string }>(
+      `SELECT pg_get_userbyid(member) AS member FROM pg_auth_members
+        WHERE roleid = 'atlas_ops_definer'::regrole`,
+    );
+    expect(members.map((m) => m.member)).toEqual(['atlas_migrator']);
+    for (const login of [ordinary, platform])
+      await login(async (client) => {
+        await expect(client.query('SET ROLE atlas_ops_definer')).rejects.toThrow(
+          /permission denied/,
+        );
+      });
+    // What it may touch: the custody tables, and no other schema at all.
+    const reach = await admin<{ schema: string; usage: boolean }>(
+      `SELECT nspname AS schema, has_schema_privilege('atlas_ops_definer', oid, 'USAGE') AS usage
+         FROM pg_namespace WHERE nspname = ANY ($1) ORDER BY 1`,
+      [['ops', 'issuer', 'identity', 'audit']],
+    );
+    expect(Object.fromEntries(reach.map((r) => [r.schema, r.usage]))).toEqual({
+      audit: false,
+      identity: false,
+      issuer: false,
+      ops: true,
+    });
+    // No privilege on any table, view or sequence outside ops, in any schema (public included).
+    const outside = await admin<{ name: string }>(
+      `SELECT n.nspname || '.' || c.relname AS name
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND n.nspname <> 'ops'
+          AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+          AND (has_table_privilege('atlas_ops_definer', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+               OR (c.relkind = 'S' AND has_sequence_privilege('atlas_ops_definer', c.oid, 'USAGE, SELECT, UPDATE')))`,
+    );
+    expect(outside).toEqual([]);
+    const tables = await admin<{ table: string; privileges: string }>(
+      `SELECT c.relname AS table,
+              concat_ws(',',
+                CASE WHEN has_table_privilege('atlas_ops_definer', c.oid, 'SELECT') THEN 'SELECT' END,
+                CASE WHEN has_table_privilege('atlas_ops_definer', c.oid, 'INSERT') THEN 'INSERT' END,
+                CASE WHEN has_table_privilege('atlas_ops_definer', c.oid, 'UPDATE') THEN 'UPDATE' END,
+                CASE WHEN has_table_privilege('atlas_ops_definer', c.oid, 'DELETE') THEN 'DELETE' END,
+                CASE WHEN has_table_privilege('atlas_ops_definer', c.oid, 'TRUNCATE') THEN 'TRUNCATE' END)
+                AS privileges
+         FROM pg_class c WHERE c.relnamespace = 'ops'::regnamespace AND c.relkind = 'r'`,
+    );
+    expect(
+      Object.fromEntries(tables.filter((t) => t.privileges).map((t) => [t.table, t.privileges])),
+    ).toEqual({
+      allowed_approval_mode: 'SELECT',
+      dead_letter: 'SELECT,INSERT,UPDATE',
+      dead_letter_replay: 'SELECT,INSERT,UPDATE',
+      outbox: 'INSERT',
     });
   });
 
@@ -844,6 +929,84 @@ describe('replay (A4)', () => {
     ]);
   });
 
+  it('counts every release that may have reached the broker toward the limit of three', async () => {
+    const letter = await held(A, await die(event(A)));
+    // Three earlier releases of the same message whose outcome was never recorded, then a crash.
+    const stuck = async (attempts: number) => {
+      for (let i = 0; i < attempts; i += 1)
+        await admin(
+          `INSERT INTO ops.dead_letter_replay (id, dead_letter_id, tenant_id, operator, reason, audit_event_id)
+           VALUES (gen_random_uuid(), $1, $2, 'operator', 'earlier attempt', gen_random_uuid())`,
+          [letter.id, A],
+        );
+      await admin(
+        `UPDATE ops.dead_letter SET state = 'replaying', replay_request = gen_random_uuid(),
+                replaying_since = now() - interval '11 minutes' WHERE id = $1`,
+        [letter.id],
+      );
+    };
+    await stuck(3);
+    expect((await replay(A, [letter.id])).statusCode).toBe(409);
+    // Releases the broker certainly did not take (returned to custody) do not count.
+    await admin(
+      'UPDATE ops.dead_letter_replay SET finished_at = now(), published = false WHERE dead_letter_id = $1',
+      [letter.id],
+    );
+    await stuck(2);
+    expect((await replay(A, [letter.id])).statusCode).toBe(200);
+  });
+
+  it('refuses a reason with control characters', async () => {
+    const letter = await held(A, await die(event(A)));
+    expect(
+      (await replay(A, [letter.id], 'Consumer defect fixed\u001b[31m in release 1.2')).statusCode,
+    ).toBe(400);
+    // The database refuses it as well, whoever calls it.
+    await expect(
+      withClient(db.roleUrl('custody-service'), async (client) => {
+        await client.query('BEGIN');
+        await client.query("SELECT ops.begin_tenant_context('tenant', $1)", [[A]]);
+        await client.query(
+          'SELECT * FROM ops.request_dead_letter_replay(gen_random_uuid(), $1, $2::uuid[], $3, $4, ARRAY[]::jsonb[], NULL)',
+          [A, [letter.id], 'operator', 'Line one\nforged log line'],
+        );
+      }),
+    ).rejects.toThrow(/named operator and a reason/);
+  });
+
+  it('refuses single-person replay where the deployment does not list it (ADR-039)', async () => {
+    const letter = await held(A, await die(event(A)));
+    expect(
+      await recordApprovalMode({
+        databaseUrl: db.migratorUrl,
+        environment: 'production',
+        explicit: true,
+      }),
+    ).toBe('delisted');
+    try {
+      const response = await replay(A, [letter.id]);
+      expect(response.statusCode).toBe(403);
+      expect(response.body).toMatch(/two-person approval/);
+      expect((await list(A)).find((l) => l.id === letter.id)).toMatchObject({ state: 'held' });
+      // An unset ATLAS_ENV changes nothing: it does not re-enable replay.
+      expect(
+        await recordApprovalMode({
+          databaseUrl: db.migratorUrl,
+          environment: 'development',
+          explicit: false,
+        }),
+      ).toBe('unchanged');
+      expect((await replay(A, [letter.id])).statusCode).toBe(403);
+    } finally {
+      await recordApprovalMode({
+        databaseUrl: db.migratorUrl,
+        environment: 'test',
+        explicit: true,
+      });
+    }
+    expect((await replay(A, [letter.id])).statusCode).toBe(200);
+  });
+
   it('holds a message again when the broker has nowhere to put it', async () => {
     const letter = await held(A, await die(event(A)));
     const channel = await (await as().connection()).createChannel();
@@ -896,6 +1059,11 @@ describe('going back', () => {
     await custody.stop();
     const down = () =>
       migrate({ databaseUrl: db.migratorUrl, direction: 'down', owner: 'ops', count: 1 });
+    // The replay hardening goes back first, and freely: it holds no message.
+    await down();
+    expect(await admin("SELECT to_regclass('ops.allowed_approval_mode')::text AS name")).toEqual([
+      { name: null },
+    ]);
     await expect(down()).rejects.toThrow(/still in custody/);
     expect((await admin('SELECT 1 FROM ops.dead_letter LIMIT 1')).length).toBe(1);
     await admin(

@@ -6,6 +6,7 @@
  *   migrate down    --owner <schema>  [--count <n>]   (default count 1)
  *   migrate status
  */
+import { recordApprovalMode } from '../approval-mode.js';
 import { migrate, migrationStatus } from '../migrate.js';
 import { provisionDatabaseRoles } from '../roles.js';
 import {
@@ -58,6 +59,17 @@ try {
     for (const [schema, ran] of Object.entries(results)) {
       console.log(
         `${schema}: ${ran.length === 0 ? 'nothing to do' : `${command} ${ran.map((m) => m.name).join(', ')}`}`,
+      );
+    }
+    if (command === 'up') {
+      // ADR-039: single-person dead-letter replay only where ATLAS_ENV explicitly says non-production.
+      const change = await recordApprovalMode({
+        databaseUrl,
+        environment,
+        explicit: process.env.ATLAS_ENV !== undefined,
+      });
+      console.log(
+        `single-person dead-letter replay: ${change} (ATLAS_ENV=${process.env.ATLAS_ENV ?? 'unset'})`,
       );
     }
   } else if (command === 'provision-roles') {

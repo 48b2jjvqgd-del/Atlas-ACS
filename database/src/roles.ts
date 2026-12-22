@@ -15,6 +15,11 @@ import { MIGRATIONS_TABLE } from './constants.js';
  *                           plus EXECUTE on <schema>.begin_platform_context(), which the ordinary
  *                           login does not have. Only the services in `platformScopeServices` get
  *                           one. Neither login is a member of any role, so neither can SET ROLE.
+ *   atlas_ops_definer       (ADR-039) NOLOGIN owner of the dead-letter custody functions. It has
+ *                           privileges on the custody tables in `ops` and nothing else, so a flaw in
+ *                           a custody function cannot reach another schema (the migrator, which owns
+ *                           every schema, would). Only the migrator is a member, so that migrations
+ *                           can replace those functions; no service login can SET ROLE to it.
  *
  * Role names and grants derive from the service catalogue, so migrations never mention roles or
  * passwords and a company DBA can map them onto their own role scheme.
@@ -23,6 +28,31 @@ import { MIGRATIONS_TABLE } from './constants.js';
  * separate step from migration; grants are re-applied by the migrator after every migration run.
  */
 export const MIGRATOR_ROLE = 'atlas_migrator';
+
+/** NOLOGIN owner of the custody functions (ADR-039); see the table above. */
+export const OPS_DEFINER_ROLE = 'atlas_ops_definer';
+
+/** The SECURITY DEFINER custody functions atlas_ops_definer owns. */
+export const opsDefinerFunctions = [
+  'ingest_dead_letter(text, text, bytea, jsonb, jsonb, text, boolean, integer, text)',
+  'list_dead_letters(uuid, text, integer)',
+  'dead_letter_summary()',
+  'request_dead_letter_replay(uuid, uuid, uuid[], text, text, jsonb[], text)',
+  'finish_dead_letter_replay(uuid, uuid, uuid, boolean)',
+] as const;
+
+/** Exactly what those functions need, and all atlas_ops_definer holds. */
+const opsDefinerTablePrivileges: Readonly<Record<string, string>> = {
+  dead_letter: 'SELECT, INSERT, UPDATE',
+  dead_letter_replay: 'SELECT, INSERT, UPDATE',
+  outbox: 'INSERT',
+  allowed_approval_mode: 'SELECT',
+};
+const opsDefinerHelpers = [
+  'tenant_context_all()',
+  'tenant_context_ids()',
+  'assert_custody_context(uuid)',
+];
 
 export type PrivilegeProfile = 'read-write' | 'append-only';
 
@@ -94,7 +124,13 @@ export const restrictedTables: Readonly<Record<string, Readonly<Record<string, s
   // which it can only append to (ADR-042).
   audit: { audit_record: 'SELECT', outbox: 'INSERT' },
   // Dead letters are reached only through functions, by either login (ADR-039).
-  ops: { dead_letter: null, dead_letter_replay: null, outbox: 'INSERT' },
+  ops: {
+    dead_letter: null,
+    dead_letter_replay: null,
+    outbox: 'INSERT',
+    // Whether one person may replay (ADR-039). Only the migration runner writes it.
+    allowed_approval_mode: null,
+  },
 };
 
 /** What a platform login gets instead, where it differs: the process that writes and relays. */
@@ -152,6 +188,31 @@ export async function provisionDatabaseRoles(options: ProvisionOptions): Promise
     await ensureLoginRole(client, MIGRATOR_ROLE, options.migratorPassword);
     await client.query(
       `GRANT CONNECT, CREATE, TEMPORARY ON DATABASE ${ident(database)} TO ${MIGRATOR_ROLE}`,
+    );
+
+    // The custody functions' owner (ADR-039): no login, no attributes, member of nothing; only the
+    // migrator belongs to it (to create and replace those functions). Any other membership is removed.
+    const definerOptions = 'NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS';
+    const definerExists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [
+      OPS_DEFINER_ROLE,
+    ]);
+    await client.query(
+      `${definerExists.rowCount === 0 ? 'CREATE' : 'ALTER'} ROLE ${OPS_DEFINER_ROLE} ${definerOptions}`,
+    );
+    const definerMemberships = await client.query<{ role: string; member: string }>(
+      `SELECT r.rolname AS role, m.rolname AS member
+         FROM pg_auth_members a
+         JOIN pg_roles r ON r.oid = a.roleid
+         JOIN pg_roles m ON m.oid = a.member
+        WHERE (r.rolname = $1 AND m.rolname <> $2) OR m.rolname = $1`,
+      [OPS_DEFINER_ROLE, MIGRATOR_ROLE],
+    );
+    for (const { role, member } of definerMemberships.rows) {
+      await client.query(`REVOKE ${ident(role)} FROM ${ident(member)}`);
+      log(`removed role membership ${member} -> ${role}`);
+    }
+    await client.query(
+      `GRANT ${OPS_DEFINER_ROLE} TO ${MIGRATOR_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN FALSE`,
     );
 
     for (const { service, role, platformRole } of serviceRoles()) {
@@ -228,7 +289,8 @@ async function transferSchemaOwnership(client: pg.Client, schema: string): Promi
      UNION ALL
      SELECT 'FUNCTION', p.proname, pg_get_function_identity_arguments(p.oid)
        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = $1`,
+      WHERE n.nspname = $1
+        AND p.proowner <> coalesce((SELECT oid FROM pg_roles WHERE rolname = '${OPS_DEFINER_ROLE}'), 0)`,
     [schema],
   );
   for (const object of objects.rows) {
@@ -312,5 +374,53 @@ export async function applyServiceGrants(
     applied.push(`${schema} → ${role} (${label})`);
     log(`granted ${schema} to ${role} (${label})`);
   }
+  if (await applyOpsDefinerOwnership(client)) {
+    applied.push(`ops custody functions → ${OPS_DEFINER_ROLE}`);
+    log(`custody functions owned by ${OPS_DEFINER_ROLE}`);
+  }
   return applied;
+}
+
+/**
+ * Gives the custody functions to atlas_ops_definer with exactly the privileges they need (ADR-039).
+ * Runs as the migrator after every migration, so a function a migration creates or recreates is
+ * handed over at once. Skipped (false) when the schema or the role does not exist yet.
+ */
+async function applyOpsDefinerOwnership(client: pg.Client | pg.PoolClient): Promise<boolean> {
+  const [schemaExists, roleExists] = await Promise.all([
+    client.query("SELECT 1 FROM pg_namespace WHERE nspname = 'ops'"),
+    client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [OPS_DEFINER_ROLE]),
+  ]);
+  if (schemaExists.rowCount === 0 || roleExists.rowCount === 0) return false;
+  const definer = ident(OPS_DEFINER_ROLE);
+  await client.query(`GRANT USAGE ON SCHEMA ops TO ${definer}`);
+  await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA ops FROM ${definer}`);
+  await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA ops FROM ${definer}`);
+  for (const [table, privileges] of Object.entries(opsDefinerTablePrivileges)) {
+    const present = await client.query('SELECT to_regclass($1) AS present', [`ops.${table}`]);
+    if (present.rows[0]?.present) {
+      await client.query(`GRANT ${privileges} ON ops.${ident(table)} TO ${definer}`);
+    }
+  }
+  for (const helper of opsDefinerHelpers) {
+    const present = await client.query('SELECT to_regprocedure($1) AS present', [`ops.${helper}`]);
+    if (present.rows[0]?.present) {
+      await client.query(`GRANT EXECUTE ON FUNCTION ops.${helper} TO ${definer}`);
+    }
+  }
+  let handed = false;
+  for (const signature of opsDefinerFunctions) {
+    const owner = await client.query<{ owner: string | null }>(
+      'SELECT pg_get_userbyid(proowner) AS owner FROM pg_proc WHERE oid = to_regprocedure($1)',
+      [`ops.${signature}`],
+    );
+    if (owner.rowCount === 0) continue;
+    handed = true;
+    if (owner.rows[0]!.owner === OPS_DEFINER_ROLE) continue;
+    // A new owner needs CREATE on the schema at the moment of the change, and only then.
+    await client.query(`GRANT CREATE ON SCHEMA ops TO ${definer}`);
+    await client.query(`ALTER FUNCTION ops.${signature} OWNER TO ${definer}`);
+    await client.query(`REVOKE CREATE ON SCHEMA ops FROM ${definer}`);
+  }
+  return handed;
 }

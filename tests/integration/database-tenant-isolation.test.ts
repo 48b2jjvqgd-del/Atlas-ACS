@@ -931,6 +931,8 @@ const dataTables: Record<string, Isolation> = {
   'ops.dead_letter': 'tenant',
   'ops.dead_letter_replay': 'tenant',
   'ops.outbox': 'outbox',
+  // Whether one person may replay (ADR-039): no service login has any privilege; migrator only.
+  'ops.allowed_approval_mode': 'privileged',
 };
 const foundationTables: Record<string, Isolation> = {
   tenant_context: 'context',
@@ -1103,7 +1105,18 @@ describe('isolation catalogue', () => {
     for (const fn of definers.rows) {
       // A pinned search_path: a caller cannot redirect an unqualified name to its own object.
       expect(fn.config, `${fn.name} search_path`).toEqual(['search_path=pg_catalog, pg_temp']);
-      expect(fn.owner, `${fn.name} owner`).toBe('atlas_migrator');
+      // The custody functions belong to a NOLOGIN role with privileges in ops only (ADR-039), so a
+      // flaw in one cannot reach another schema; everything else to the migrator.
+      const custody = [
+        'ops.dead_letter_summary',
+        'ops.finish_dead_letter_replay',
+        'ops.ingest_dead_letter',
+        'ops.list_dead_letters',
+        'ops.request_dead_letter_replay',
+      ];
+      expect(fn.owner, `${fn.name} owner`).toBe(
+        custody.includes(fn.name) ? 'atlas_ops_definer' : 'atlas_migrator',
+      );
       expect(fn.public_execute, `${fn.name} not executable by PUBLIC`).toBe(false);
     }
   });

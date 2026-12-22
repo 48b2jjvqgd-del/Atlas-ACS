@@ -92,10 +92,17 @@ export async function replayDeadLetters(
     const { code } = error as { code?: string };
     // Which of them, and whether it exists for someone else, is not said.
     if (code === 'DL404') throw new AtlasError('NOT_FOUND');
+    if (code === 'DL403') {
+      // ADR-039: this deployment does not list single-person replay (slice B: two people).
+      throw new AtlasError('FORBIDDEN', {
+        detail:
+          'Replay by one person is not permitted in this deployment; it needs two-person approval, which is not available yet',
+      });
+    }
     if (code === 'DL409') {
       throw new AtlasError('CONFLICT', {
         detail:
-          'At least one of these cannot be replayed: it is already replayed or in progress, has been replayed three times, or cannot be attributed safely',
+          'At least one of these cannot be replayed: it is already replayed or in progress, has been released three times, or cannot be attributed safely',
       });
     }
     throw error;
