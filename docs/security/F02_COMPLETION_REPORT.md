@@ -5,6 +5,28 @@ Written for: the owner, who decides on closure, and the independent reviewer.
 **Date:** 16 December 2026, updated 21 December. **Branch:** `security/f02-tenant-isolation`, pushed. **Code:** `8a1a997`, then
 `8a541c0`; later commits hold only documents and evidence.
 
+## Update, 22 December 2026
+
+This section supersedes the update of 21 December, which is kept below as the record of that date. The full
+decision document is [F02_OWNER_APPROVAL.md](F02_OWNER_APPROVAL.md).
+
+**Status: AWAITING OWNER DECISIONS. F-02 is not closed.** Six commits have been added since `84a11b6`. They
+are local and not pushed:
+
+- `203f485`: the VK-4 correction, D-12 pin and evidence, which existed only in `main`'s uncommitted working
+  tree, are recovered.
+- `03bdc37`: ADR-039 deviations 1, 2 and 6 are closed in the database.
+- `3573568`: a procedure and a read-only preflight for deviation 4.
+- `0ad716a`: monitoring foundations.
+- `45b7976`: identity-platform-service fixes.
+- The commit that adds this section holds documents and evidence only.
+
+Locally, all 317 integration tests, 421 unit tests and 21 smoke tests pass, none skipped. Ten weakening
+mutations were all detected. GitHub CI has not run on these commits. The 21 December table changes as
+follows. Slice A deviations: 1, 2, 4 and 6 resolved, 3 and 7 await your decision, and 5 belongs to slice B.
+The D-12 digest is confirmed as approved on 13 December, so step 2 of the 21 December closure list is
+done. Independent verification is still **No** for every part.
+
 ## Update, 21 December 2026
 
 This section replaces the recommendation, status, risks and closure steps below, which are kept as the record

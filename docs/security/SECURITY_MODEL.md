@@ -273,6 +273,15 @@ owner cannot change, truncate or (for 400 days) delete entries while the guard t
 owner (`atlas_migrator`) and a superuser could drop those triggers: the log is tamper-resistant
 against the services, not against a database administrator. Nothing alerts on the log yet.
 
+_Update (22 December 2026)._ Each successful declaration now also increments the metric
+`atlas_platform_scope_declared_total{reason,routine}` (`packages/service-kit/src/data/scope.ts`,
+`runtime.ts`). Six Prometheus rules (`infrastructure/monitoring/prometheus/rules/atlas-isolation.rules.yml`,
+tested with promtool in CI job `monitoring-rules`) fire on: repeated cross-issuer refusals, a service caller
+that is not allowed, platform scope declared by a process that should not hold it, any non-routine
+declaration, unusual volume of them, and dead-letter replays. These are foundations only. No Alertmanager or
+notification route exists, so nobody is notified yet, and the log itself is still not alerted on. The rules
+read metrics, which a compromised process could stop emitting; the log in the database remains the record.
+
 **Direct access to all rows without a declaration.** `atlas_migrator` owns the tables and is exempt
 from RLS. It is used only for migrations, grants, the permission-catalogue synchronisation and
 development seeds, never by a running service.

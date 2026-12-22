@@ -24,6 +24,12 @@ tests. Weakening tests: 9 of 10 mutations were detected; the tenth is equivalent
 decision are listed in DECISIONS.md, ADR-039 "Slice A"; the most important is that one person can replay
 (two-person approval is slice B), so slice A is not fit for production.
 
+_Update (22 December 2026)._ The database now enforces this: single-person replay is refused (`DL403`)
+unless the environment is explicitly development, test or simulation (`ops.allowed_approval_mode`). The
+functions are owned by NOLOGIN `atlas_ops_definer`, and the limit of 3 replays is counted per lineage in the
+database (commit `03bdc37`). Present state of every deviation: DECISIONS.md, ADR-039, "Resolution of the
+deviations (22 December 2026)".
+
 The finding below is kept as it was written.
 
 A dead letter is an event that a consumer could not process after its retries. Today the only such queue is

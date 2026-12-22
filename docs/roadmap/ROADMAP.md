@@ -333,6 +333,11 @@ ADR-039 **slice A** (per-service broker users, dead-letter custody and audited s
 was implemented on the F-02 branch under the owner's separate authorisation of 16 December 2026. It
 covers parts of F02-S2, F02-S4 and F02-S5 but does not pass any of their gates; F02-S1, F02-S3,
 F02-S6 and F02-S7 have not started (ADR-039, "Slice A").
+_Update (22 December 2026)._ The custody functions now have their definer owner, and the replay limit is
+counted in the database (part of F02-S2). Single-person replay is refused outside explicitly
+non-production environments. Gates are unchanged. Whether slice A satisfies the dead-letter part of
+entry condition 1 is the owner's decision D-21 ([F02_OWNER_APPROVAL.md](../security/F02_OWNER_APPROVAL.md)).
+F-02 is not closed, and Stage 1B has not started.
 
 | Activity                                 | Purpose                                                                                                                                                     | Depends on                                                       | Gate groups                                     |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------------------------- |

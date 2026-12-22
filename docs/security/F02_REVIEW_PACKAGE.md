@@ -9,6 +9,120 @@ for the author, has done counts as that verification.
 
 Updated 21 December 2026 for `security/f02-tenant-isolation` at `23fae32` and the document commits after it.
 
+## Update, 22 December 2026
+
+Since `84a11b6` (the last pushed commit), six commits have been added, five of them with code. **They have
+not been pushed yet.** Until the owner authorises a push, the remote branch and pull request #37 do not
+include them. Review the branch only after it shows these commits:
+
+| Commit    | Content                                                                                                                                                                                                                                                                    | Please                                                          |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `203f485` | Work recovered from `main`'s uncommitted working tree: the VK-4 sign-out correction (gateway, Lua, portal, CI job), the D-12 RabbitMQ 4.4.1 pin and its evidence, VK-1/VK-2 evidence. See `docs/security/recovery/F02_RECOVERY_MANIFEST.md` for how each change was chosen | Review in full, against the 14 December findings (below)        |
+| `03bdc37` | ADR-039 deviations 1, 2 and 6: NOLOGIN `atlas_ops_definer` owns the custody functions; single-person replay refused (`DL403`) unless the environment is explicitly non-production; replay limit counted per lineage in the database; reason refuses control characters     | Review in full                                                  |
+| `3573568` | Deviation 4: read-only `messaging-topology preflight` and `F02_LEGACY_DLQ_CUTOVER.md`                                                                                                                                                                                      | Review the difference                                           |
+| `0ad716a` | Monitoring foundations: `atlas_platform_scope_declared_total`, six Prometheus alert rules with promtool tests. No Alertmanager                                                                                                                                             | Review that the rules match the metrics and the routine reasons |
+| `45b7976` | identity-platform-service: event cursor safe with several replicas (`SKIP LOCKED`, monotonic); failed sign-in events read in pages so a burst is not lost                                                                                                                  | Review in full                                                  |
+| Next      | Documents only: ADR-039 deviation resolutions, ADR-043 correction, register, this package, `F02_OWNER_APPROVAL.md`                                                                                                                                                         | Confirm no code change                                          |
+
+### The 14 December review of VK-4 and D-12
+
+An earlier independent review exists. Its findings are recorded, as the owner relayed them, in
+[reviews/2026-12-14-VK4-D12-INDEPENDENT-REVIEW-FINDINGS.md](reviews/2026-12-14-VK4-D12-INDEPENDENT-REVIEW-FINDINGS.md).
+It covered only VK-4 and D-12, as they stood on 14 December, in `main`'s working tree. It did not cover the
+remediation that followed, or any F-02 commit. Its findings stand as stated and are not re-graded here.
+
+| Finding | Subject (summary; the record holds the wording)                 | Author's response                                                                                                                                                                   | Evidence                                                                                                                            | Needs                                                 |
+| ------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| A1      | Pending-revocation capacity edge case                           | Bound `SESSION_PENDING_REVOCATION_MAX`; on overflow, refuse sessions issued before the cutoff until it expires                                                                      | `gateway-session-revocation.test.ts` (capacity reached; unqueued id; recovery; restart residual documented); two mutations detected | Independent verification                              |
+| A2      | Cross-instance failure policy                                   | Not closed by code. Residual exposures (a) to (d) documented in `VK4_REMEDIATION_REVIEW.md`                                                                                         | —                                                                                                                                   | Owner: D-17                                           |
+| A3      | Durability and configuration                                    | Edge cases tested against real Valkey. Durability after a crash not established                                                                                                     | 29 of 29 tests on a disposable Valkey, none skipped (22 December)                                                                   | Owner: D-18 (production); independent verification    |
+| A4      | CI coverage                                                     | CI job `session-revocation` starts a disposable Valkey and fails if any test was skipped                                                                                            | `.github/workflows/ci.yml`                                                                                                          | **Has never run on GitHub**: needs an authorised push |
+| A5      | Severity and register                                           | The reviewer recommended Medium provisionally; distinct identifier D-16 proposed for the D-11 collision; register separates defect, residuals and tests                             | —                                                                                                                                   | Owner: D-11 (proposed identifier D-16)                |
+| B1      | RabbitMQ `rabbit_fifo_dlx_sup` restart-intensity event on 4.4.1 | Analysed 14 December (`F02_S0_RABBITMQ_DIGEST.md` section 8): the mechanism is in code identical in 4.4.0 and 4.4.1, so not attributable to 4.4.1; the healthcheck cannot detect it | Not seen in the isolated 4.4.1 broker log on 22 December (5 starts, including the broker-restart test)                              | Independent verification; AM-17 runs check the log    |
+
+### Trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph Issuer side
+    IU[Issuer user] --> GW
+  end
+  subgraph Platform side
+    PU[Platform user, MFA] --> GW
+  end
+  GW[api-gateway<br/>sessions in Valkey] -->|service token| IS[issuer / identity / audit-service<br/>tenant login, RLS]
+  GW -->|platform routes only| PS[*-platform-service<br/>platform login, recorded scope]
+  GW -->|platform routes only| CS[custody-service<br/>both ops logins]
+  IS --> PG[(PostgreSQL<br/>forced RLS)]
+  PS --> PG
+  CS --> PG
+  IS -->|own broker user, user-id checked| MQ[(RabbitMQ 4.4.1)]
+  PS --> MQ
+  MQ -->|dead-letter queues, custody only| CS
+  PS -->|realm-management| KC[Keycloak]
+  OP[Operator: broker admin, migrator] -.->|outside the services| MQ
+  OP -.-> PG
+```
+
+The boundaries to test are: the issuer side and the platform side at the gateway; one issuer against
+another in PostgreSQL; tenant process and platform process (D-9); one service's broker user against
+another's; and the operator credentials, which no service holds.
+
+### Threats in scope
+
+Covered: a malicious issuer user, and a compromised tenant-facing service process, attempting to read or
+change another issuer's data, to obtain platform scope, to impersonate another service on the broker, or to
+read or replay dead letters. An issuer learning whether an email address has an account (D-15). A
+signed-out session that stays usable (VK-4).
+
+Not covered: a compromised platform process acting inside its own recorded scope (accepted by ADR-042, now
+alerted on); a compromised operator or migration job; a compromised Keycloak; a service that declares an
+issuer it knows the id of (ADR-034, tracked separately); production configuration, which does not exist.
+
+### Further questions
+
+7. Can `atlas_ops_definer`, or a caller of its functions, reach anything outside `ops`? Can an
+   environment that is not explicitly development, test or simulation end up with `single-person` listed?
+8. Does the lineage count (subscription and payload digest) hold when two requests for the same lineage
+   run concurrently, or when a release's outcome is unknown?
+9. Does the VK-4 overflow guard fail closed in every path, including gateway restart?
+10. Can several identity-platform-service replicas lose or duplicate a failed sign-in audit event?
+
+### Reproducing the author's checks
+
+```bash
+pnpm install --frozen-lockfile --offline
+pnpm typecheck && pnpm lint && pnpm test
+# Isolated infrastructure: set COMPOSE_PROJECT_NAME and other ports if another stack is running
+docker compose up -d postgres valkey rabbitmq && pnpm db:provision && pnpm db:migrate
+pnpm exec vitest run --project integration
+# VK-4: a disposable Valkey, as in the CI job session-revocation
+ATLAS_DEFECT_VALKEY_URL=redis://:<password>@127.0.0.1:16399/0 pnpm exec vitest run --project integration \
+  tests/integration/gateway-session-revocation.test.ts tests/integration/gateway-audit-defects.test.ts
+docker run --rm -v "$PWD/infrastructure/monitoring/prometheus:/p:ro" --entrypoint promtool prom/prometheus \
+  test rules /p/rules/atlas-isolation.test.yml
+```
+
+The author's results for these on 22 December are in [F02_OWNER_APPROVAL.md](F02_OWNER_APPROVAL.md),
+section D. They are claims to check.
+
+### Findings template
+
+Add one row per finding in your own document:
+
+| ID  | Severity (Critical/High/Medium/Low/Info) | Component | Commit | Description | Reproduction | Recommendation |
+| --- | ---------------------------------------- | --------- | ------ | ----------- | ------------ | -------------- |
+
+Verdict per part: database isolation; D-9 (three splits); D-15 with F-08; dead-letter custody with the
+22 December hardening; VK-4 remediation; monitoring foundations. For each: pass, pass with findings, or fail.
+
+### Remediation tracking
+
+The developer adds one row per finding, and the reviewer confirms each fix:
+
+| Finding | Fix commit | Test that would have caught it | Reviewer confirmed (name, date) |
+| ------- | ---------- | ------------------------------ | ------------------------------- |
+
 ## What to review
 
 The branch is pushed. Draft pull request #37 shows it against `main`; it must not be merged until the owner

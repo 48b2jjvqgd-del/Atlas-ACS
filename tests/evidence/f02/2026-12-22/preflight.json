@@ -1,0 +1,75 @@
+{
+  "subscription": "audit-service.activity-recorded",
+  "checkedAt": "2026-12-22T00:08:18.812Z",
+  "broker": "127.0.0.1",
+  "consumersMaySwitch": true,
+  "legacyRetired": true,
+  "legacyDeadLetters": 0,
+  "blockers": [],
+  "queues": [
+    {
+      "queue": "audit-service.activity-recorded.v2",
+      "version": 2,
+      "role": "main",
+      "exists": true,
+      "messages": 529,
+      "consumers": 0
+    },
+    {
+      "queue": "audit-service.activity-recorded.v2.retry.1",
+      "version": 2,
+      "role": "retry",
+      "exists": true,
+      "messages": 0,
+      "consumers": 0
+    },
+    {
+      "queue": "audit-service.activity-recorded.v2.retry.2",
+      "version": 2,
+      "role": "retry",
+      "exists": true,
+      "messages": 0,
+      "consumers": 0
+    },
+    {
+      "queue": "audit-service.activity-recorded.v2.retry.3",
+      "version": 2,
+      "role": "retry",
+      "exists": true,
+      "messages": 0,
+      "consumers": 0
+    },
+    {
+      "queue": "audit-service.activity-recorded.v2.retry.4",
+      "version": 2,
+      "role": "retry",
+      "exists": true,
+      "messages": 0,
+      "consumers": 0
+    },
+    {
+      "queue": "audit-service.activity-recorded.v2.dlq",
+      "version": 2,
+      "role": "dead-letter",
+      "exists": true,
+      "messages": 0,
+      "consumers": 0
+    },
+    {
+      "queue": "audit-service.activity-recorded",
+      "version": 1,
+      "role": "main",
+      "exists": false,
+      "messages": 0,
+      "consumers": 0
+    },
+    {
+      "queue": "audit-service.activity-recorded.dlq",
+      "version": 1,
+      "role": "dead-letter",
+      "exists": false,
+      "messages": 0,
+      "consumers": 0
+    }
+  ]
+}

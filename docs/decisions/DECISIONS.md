@@ -899,6 +899,22 @@ Tests: `tests/integration/dead-letter-custody.test.ts`, `database-tenant-isolati
 7. **custody-service holds both of its logins.** It serves platform staff only and is itself the
    dedicated process, so it has no separate platform process (unlike issuer, identity and audit).
 
+**Resolution of the deviations (22 December 2026).** The list above records slice A as first committed.
+It is kept unchanged. Present state, on branch `security/f02-tenant-isolation` (commits `03bdc37`,
+`3573568`):
+
+| #   | Present state                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Disposition                                    |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| 1   | **Restored to the design.** Migration `20261221090000_custody-replay-hardening` and `database/src/roles.ts`: the five custody `SECURITY DEFINER` functions are owned by NOLOGIN `atlas_ops_definer`, with no attributes and privileges only on `ops`. Tested (`dead-letter-custody`, `database-tenant-isolation`); mutation-checked. Residual: `atlas_migrator` is a member of the definer, so a compromised migration job can still read custody payloads, as for every schema. | Resolved                                       |
+| 2   | **Enforced in the database.** `request_dead_letter_replay` refuses with `DL403` unless `ops.allowed_approval_mode` lists `single-person`. `db:migrate` lists it only when `ATLAS_ENV` is explicitly development, test or simulation, and removes it for staging and production. Single-person replay is therefore impossible in production until slice B. Tested; mutation-checked.                                                                                              | Resolved for slice A; production needs slice B |
+| 3   | Unchanged. No service holds the broker administrator credential (`scripts/compose-secrets.test.mjs`).                                                                                                                                                                                                                                                                                                                                                                            | **Owner decision** (D-19, proposed)            |
+| 4   | **Procedure and preflight.** `docs/security/F02_LEGACY_DLQ_CUTOVER.md` and `messaging-topology preflight [--require-retired]`, read-only, exit 1 while version-1 queues hold messages. No production deployment has existed, so no production queue holds version-1 messages.                                                                                                                                                                                                    | Resolved                                       |
+| 5   | Unchanged. Retention (D-2, D-3) is slice B.                                                                                                                                                                                                                                                                                                                                                                                                                                      | Deferred to slice B; production blocker        |
+| 6   | **Counted in the database.** A release counts toward D-1's limit of 3 per lineage (subscription and payload digest), including releases whose outcome is unknown. The header is no longer trusted for the limit. Tested; mutation-checked.                                                                                                                                                                                                                                       | Resolved                                       |
+| 7   | Unchanged. Its permissions are platform-only, the gateway is its only caller, and issuer users receive `403` (`dead-letter-custody` tests).                                                                                                                                                                                                                                                                                                                                      | **Owner decision** (D-20, proposed)            |
+
+Reason text with control characters is now refused by both the contract and the database.
+
 Not in slice A (slice B): two-person approval, request digests (RFC 8785), WebAuthn `hwk` for approvers,
 discard, retention, the offboarding decision record and break-glass retirement.
 
@@ -1126,6 +1142,16 @@ they sign in, which is stricter than before.
 offboarding job (ADR-041): state in PostgreSQL, a scan for due ids, then one transaction per issuer in that
 issuer's scope. The broker is not used: events are visible to every service that holds the shared broker
 credential, and would carry email addresses.
+
+_Correction (22 December 2026)._ The sentence above described the broker before F-02 slice A. Since
+slice A (ADR-039, `infrastructure/docker/rabbitmq/service-users.txt`) every service has its own broker
+user, and each user can read only the queues listed for it. No service holds a shared credential. The
+decision not to use the broker still holds, for three reasons that remain true. First, an invitation
+message that failed would be dead-lettered, so email addresses would reach the custody queue and the
+operators who handle it. Second, the broker administrator credential, kept for operators and tests
+(ADR-039 slice A deviation 3), can read every queue. Third, the state row in PostgreSQL is needed in
+any case. The "A message on RabbitMQ" row in the table below should be read the same way. This correction
+does not approve the ADR. Approval remains with the owner (`docs/security/F02_OWNER_APPROVAL.md`).
 
 **Alternatives considered.**
 

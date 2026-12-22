@@ -15,6 +15,7 @@ are the earlier record, from 16 December, before the branch was pushed.
 | `5f1b37e` | identity- and audit-service split (ADR-042)                                                                      | 6 of 6 passed                                                                                                    | `49938971896` |
 | `5961b37` | ADR-039 slice A: dead-letter custody                                                                             | 5 of 6 passed; **Full stack failed at startup**: challenge-engine had no Valkey connection (defect of `5961b37`) | `50924395980` |
 | `23fae32` | Fix: challenge-engine's Valkey connection, and a test that every service's connections match its declared stores | see PR #37                                                                                                       | —             |
+| `84a11b6` | Head of pull request #37, including `23fae32` and the slice A documents                                          | 6 of 6 passed                                                                                                    | `50925810241` |
 
 Local runs on `5961b37` (isolated stack, RabbitMQ 4.4.1 pinned by digest): typecheck, lint and format clean;
 unit 403 of 403; integration 281 of 281 (23 files, including 24 custody tests); smoke 21 of 21; build clean;
@@ -26,6 +27,9 @@ Compose configuration valid. System and browser tests were left to GitHub Action
 
 [container-credentials.txt](container-credentials.txt) predates both changes: since `5961b37` no service holds
 the broker administrator credential, and each holds only its own broker user.
+
+**22 December 2026.** Evidence for the commits after `84a11b6` (local, not pushed) is in
+[2026-12-22/](2026-12-22/README.md).
 
 ## Record of 16 December 2026
 
