@@ -231,7 +231,7 @@ async function startService(options = '') {
     setEnabled: async () => undefined,
     requireSecondFactor: async () => true,
     endSessions: async () => undefined,
-    loginErrors: async () => [],
+    loginErrors: async () => ({ events: [], complete: true }),
   };
   // identity-service asks issuer-service for the issuer's status.
   const fakeIssuerFetch: typeof fetch = async (input) => {

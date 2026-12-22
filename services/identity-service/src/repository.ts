@@ -519,10 +519,35 @@ export async function readEventCursor(client: Queryable): Promise<number> {
   return Number(result.rows[0]?.last_event_time ?? 0);
 }
 
+/**
+ * Takes the cursor for one ingestion cycle, in the caller's transaction: null when another instance
+ * holds it, so that several identity-platform-service replicas never ingest the same events twice.
+ */
+export async function lockEventCursor(client: Queryable): Promise<number | null> {
+  const take = () =>
+    client.query<{ last_event_time: string }>(
+      'SELECT last_event_time::text FROM identity.idp_event_cursor WHERE id = 1 FOR UPDATE SKIP LOCKED',
+    );
+  let taken = await take();
+  if (taken.rowCount === 0) {
+    const exists = await client.query('SELECT 1 FROM identity.idp_event_cursor WHERE id = 1');
+    if (exists.rowCount !== 0) return null; // held by another replica
+    // First cycle ever. A replica racing here waits for the other's insert, once.
+    await client.query(
+      'INSERT INTO identity.idp_event_cursor (id, last_event_time) VALUES (1, 0) ON CONFLICT (id) DO NOTHING',
+    );
+    taken = await take();
+    if (taken.rowCount === 0) return null;
+  }
+  return Number(taken.rows[0]!.last_event_time);
+}
+
+/** Moves the cursor forward only: an older value never replaces a newer one. */
 export async function writeEventCursor(client: Queryable, value: number): Promise<void> {
   await client.query(
     `INSERT INTO identity.idp_event_cursor (id, last_event_time) VALUES (1, $1)
-     ON CONFLICT (id) DO UPDATE SET last_event_time = EXCLUDED.last_event_time`,
+     ON CONFLICT (id) DO UPDATE
+       SET last_event_time = greatest(identity.idp_event_cursor.last_event_time, EXCLUDED.last_event_time)`,
     [value],
   );
 }

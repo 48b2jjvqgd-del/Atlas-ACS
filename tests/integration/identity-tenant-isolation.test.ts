@@ -53,7 +53,7 @@ const idp = {
   setEnabled: async () => undefined,
   requireSecondFactor: async () => true,
   endSessions: async () => undefined,
-  loginErrors: async () => [],
+  loginErrors: async () => ({ events: [], complete: true }),
 };
 let worker: ReturnType<typeof createPostgresConnector>;
 const logger = createLogger({

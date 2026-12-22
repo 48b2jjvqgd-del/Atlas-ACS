@@ -107,7 +107,7 @@ beforeAll(async () => {
       true
     ),
     endSessions: async (subject: string) => void idpCalls.push(`endSessions:${subject}`),
-    loginErrors: async () => [],
+    loginErrors: async () => ({ events: [], complete: true }),
   };
   // identity-service asks issuer-service whether the issuer accepts users.
   const fakeIssuerFetch: typeof fetch = async () =>

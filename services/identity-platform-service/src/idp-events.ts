@@ -31,10 +31,18 @@ export function startIdpEventIngestion(options: {
       actor: 'identity-service',
     };
     await inPlatformScope(options.pool, declaration, async (client) => {
-      const since = await repo.readEventCursor(client);
+      // One replica at a time: another that holds the cursor is already ingesting.
+      const since = await repo.lockEventCursor(client);
+      if (since === null) return;
       // On first run only look back one hour, to avoid replaying a long history.
       const from = since > 0 ? since : Date.now() - 3_600_000;
-      const events = await options.idp.loginErrors(from);
+      const { events, complete } = await options.idp.loginErrors(from);
+      if (!complete) {
+        options.logger.error(
+          { recorded: events.length, from: new Date(from).toISOString() },
+          'more failed sign-ins since the last cycle than one cycle reads (5,000): some may not be recorded in the audit trail; check the identity provider event log for this period',
+        );
+      }
       for (const event of events) {
         const user = event.userId
           ? await client.query<{ id: string; email: string }>(
