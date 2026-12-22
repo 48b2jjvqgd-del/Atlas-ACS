@@ -118,6 +118,50 @@ async function legacyRetryQueues(
   return states;
 }
 
+/**
+ * Whether a subscription may be switched to consumers that no longer drain version 1 (ADR-039
+ * slice A, deviation 4), from the states inspectTopology returns. Read-only; decides nothing.
+ *
+ *   consumersMaySwitch  no version-1 main or delay queue holds a message or has a consumer. Until
+ *                       then a release that still drains version 1 must keep running: a slice A
+ *                       consumer's broker user may not touch those queues, so their messages
+ *                       would otherwise wait unprocessed.
+ *   legacyRetired       no version-1 queue exists at all (after `retire`).
+ *   legacyDeadLetters   messages still in the version-1 dead-letter queue. `retire` moves them into
+ *                       the version-2 one, from which custody takes them. They were moved by the
+ *                       operator's broker user, not by their producer, so custody holds them as
+ *                       `unverified`: kept, listed, never replayable in slice A.
+ */
+export interface CutoverReadiness {
+  consumersMaySwitch: boolean;
+  legacyRetired: boolean;
+  legacyDeadLetters: number;
+  blockers: string[];
+}
+
+export function cutoverReadiness(states: readonly QueueState[]): CutoverReadiness {
+  const legacy = states.filter((state) => state.version === 1 && state.exists);
+  const blockers: string[] = [];
+  for (const state of legacy) {
+    if (state.role !== 'dead-letter' && state.messages > 0)
+      blockers.push(
+        `${state.queue} holds ${state.messages} message(s): let the previous release drain it`,
+      );
+    if (state.consumers > 0)
+      blockers.push(
+        `${state.queue} has ${state.consumers} consumer(s): stop the previous release first`,
+      );
+  }
+  return {
+    consumersMaySwitch: blockers.length === 0,
+    legacyRetired: legacy.length === 0,
+    legacyDeadLetters: legacy
+      .filter((state) => state.role === 'dead-letter')
+      .reduce((sum, state) => sum + state.messages, 0),
+    blockers,
+  };
+}
+
 export async function inspectTopology(
   connector: RabbitMqConnector,
   ref: SubscriptionRef,
