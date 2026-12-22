@@ -1,0 +1,81 @@
+# promtool test rules atlas-isolation.test.yml
+rule_files:
+  - atlas-isolation.rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'atlas_access_denied_total{service="issuer-service",reason="tenant-not-accessible"}'
+        values: '0 2 4 6 8 10 12'
+      - series: 'atlas_access_denied_total{service="identity-service",reason="tenant-not-accessible"}'
+        values: '0 1 2 3 3 3 3'
+      - series: 'atlas_access_denied_total{service="custody-service",reason="caller-not-allowed"}'
+        values: '0 0 1 1 1 1 1'
+      - series: 'atlas_platform_scope_declared_total{service="issuer-service",reason="issuer.platform-read",routine="false"}'
+        values: '0 0 0 1 1 1 1'
+      - series: 'atlas_platform_scope_declared_total{service="issuer-platform-service",reason="outbox.relay",routine="true"}'
+        values: '0 100 200 300 400 500 600'
+      - series: 'atlas_platform_scope_declared_total{service="custody-service",reason="dead-letter.platform-replay",routine="false"}'
+        values: '0 0 1 1 1 1 1'
+      - series: 'atlas_http_request_duration_seconds_count{service="custody-service",route="/v1/dead-letters/replays",method="POST",status_code="200"}'
+        values: '0 0 0 1 1 1 1'
+      - series: 'atlas_http_request_duration_seconds_count{service="custody-service",route="/v1/dead-letters/replays",method="POST",status_code="403"}'
+        values: '0 1 2 3 4 5 6'
+    alert_rule_test:
+      # 12 refusals in 6 minutes from one service fires; 3 from another does not.
+      - eval_time: 6m
+        alertname: AtlasCrossIssuerProbing
+        exp_alerts:
+          - exp_labels: { service: issuer-service, severity: warning, area: tenant-isolation }
+            exp_annotations:
+              summary: 'issuer-service: 12 cross-issuer requests refused in 10 minutes'
+              runbook: 'Find the actor in the platform audit chain (action access.denied, reason tenant-not-accessible); suspend the account if it is probing.'
+      - eval_time: 3m
+        alertname: AtlasServiceCallerNotAllowed
+        exp_alerts:
+          - exp_labels: { service: custody-service, severity: critical, area: tenant-isolation }
+            exp_annotations:
+              summary: 'custody-service refused a service caller that is not allowed'
+              runbook: 'The access-denied audit entry names the calling client; treat that service as suspect until explained.'
+      # The ordinary issuer-service must never declare platform-wide scope; the relay is routine and expected.
+      - eval_time: 4m
+        alertname: AtlasPlatformScopeByUnexpectedProcess
+        exp_alerts:
+          - exp_labels:
+              {
+                service: issuer-service,
+                reason: issuer.platform-read,
+                severity: critical,
+                area: tenant-isolation,
+              }
+            exp_annotations:
+              summary: 'issuer-service declared platform-wide scope (issuer.platform-read)'
+              runbook: 'Stop the service, check which database login it holds (its configuration must not contain PLATFORM_DATABASE_URL), and review platform_access_log.'
+      # Routine relay traffic never raises the non-routine alert; a replay's platform scope does.
+      - eval_time: 2m
+        alertname: AtlasNonRoutinePlatformAccess
+        exp_alerts:
+          - exp_labels:
+              {
+                service: custody-service,
+                reason: dead-letter.platform-replay,
+                severity: info,
+                area: privileged-access,
+              }
+            exp_annotations:
+              summary: 'custody-service: platform-wide access for dead-letter.platform-replay'
+              runbook: 'Confirm the actor in platform_access_log is expected; no action if it matches a known task.'
+      - eval_time: 6m
+        alertname: AtlasNonRoutinePlatformAccessVolume
+        exp_alerts: []
+      # A successful replay fires; refused replays (403) do not.
+      - eval_time: 4m
+        alertname: AtlasDeadLetterReplayed
+        exp_alerts:
+          - exp_labels: { severity: warning, area: privileged-access }
+            exp_annotations:
+              summary: 'Dead letters were replayed by one person'
+              runbook: 'Review the replay in ops.dead_letter_replay and the audit trail (messaging.dead-letter.replay-requested): operator, reason, owner.'
+      - eval_time: 1m
+        alertname: AtlasDeadLetterReplayed
+        exp_alerts: []

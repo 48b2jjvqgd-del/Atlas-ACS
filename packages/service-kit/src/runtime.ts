@@ -23,6 +23,7 @@ import { loadServiceConfig } from './config.js';
 import { createPostgresConnector } from './connectors/postgres.js';
 import { createRabbitMqConnector } from './connectors/rabbitmq.js';
 import { createValkeyConnector } from './connectors/valkey.js';
+import { observePlatformScope, routinePlatformReasons } from './data/scope.js';
 import { ReadinessRegistry } from './health.js';
 import { createServiceClient, type ServiceClient } from './http-client.js';
 import type {
@@ -133,6 +134,14 @@ export async function createService<TShape extends z.ZodRawShape>(
   }
 
   const metrics = createServiceMetrics(definition.name);
+  // ADR-042 monitoring: every platform-wide declaration of this process becomes a metric, so that
+  // non-routine or unexpected platform-wide access can raise an alert (infrastructure/monitoring).
+  observePlatformScope(({ reason }) =>
+    metrics.platformScopeDeclared.inc({
+      reason,
+      routine: String(routinePlatformReasons.has(reason)),
+    }),
+  );
 
   // ---- Security (Stage 1A)
   const internalIssuer = config.OIDC_INTERNAL_URL ?? config.OIDC_ISSUER_URL;

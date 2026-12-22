@@ -17,6 +17,11 @@ export interface ServiceMetrics {
   messagesConsumed: Counter<'event_type' | 'outcome'>;
   /** Outbox relay results, by outcome (published, failed, set-aside). */
   outboxRelayed: Counter<'outcome'>;
+  /**
+   * Platform-wide (all issuers) database scope declared by this process, by catalogued reason and
+   * whether that reason is routine (ADR-042). Reasons are a fixed catalogue: low cardinality.
+   */
+  platformScopeDeclared: Counter<'reason' | 'routine'>;
 }
 
 export function createServiceMetrics(service: string): ServiceMetrics {
@@ -51,5 +56,19 @@ export function createServiceMetrics(service: string): ServiceMetrics {
     registers: [registry],
   });
 
-  return { registry, httpRequestDuration, accessDenied, messagesConsumed, outboxRelayed };
+  const platformScopeDeclared = new Counter({
+    name: 'atlas_platform_scope_declared_total',
+    help: 'Platform-wide (all issuers) database scope declared, by catalogued reason and routine flag',
+    labelNames: ['reason', 'routine'] as const,
+    registers: [registry],
+  });
+
+  return {
+    registry,
+    httpRequestDuration,
+    accessDenied,
+    messagesConsumed,
+    outboxRelayed,
+    platformScopeDeclared,
+  };
 }

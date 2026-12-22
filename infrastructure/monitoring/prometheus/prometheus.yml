@@ -9,6 +9,11 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+# F-02 isolation and privileged-access alerts. Evaluated here; no Alertmanager is configured, so
+# they notify nobody until one is (a production prerequisite). See the rules file.
+rule_files:
+  - /etc/prometheus/rules/*.rules.yml
+
 scrape_configs:
   - job_name: prometheus
     static_configs:

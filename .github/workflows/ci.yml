@@ -77,6 +77,24 @@ jobs:
   # VK-4 session revocation against the real Lua scripts. These tests inject faults (ACL changes,
   # maxmemory, REPLICAOF, FLUSHDB), so they need their own throwaway Valkey: never the Compose one,
   # never a shared one. No repository .env and no shared credentials are used.
+  # F-02 monitoring: the alert rules parse, the Prometheus configuration loads them, and each rule
+  # fires (and stays silent) as its promtool unit tests expect.
+  monitoring-rules:
+    name: Alert rules (promtool)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check configuration and rules, run rule unit tests
+        run: |
+          image="prom/prometheus:v3.16.0"
+          dir="$PWD/infrastructure/monitoring/prometheus"
+          docker run --rm --entrypoint promtool -v "$dir/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "$dir/rules:/etc/prometheus/rules:ro" "$image" check config --syntax-only /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool -v "$dir/rules:/r:ro" -w /r "$image" test rules atlas-isolation.test.yml
+
   session-revocation:
     name: Session revocation (VK-4, dedicated disposable Valkey)
     runs-on: ubuntu-latest

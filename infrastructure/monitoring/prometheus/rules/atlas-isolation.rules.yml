@@ -1,0 +1,74 @@
+# F-02 tenant-isolation and privileged-access alerts (ADR-042, ADR-039, ADR-032).
+#
+# Application-level signals only. These rules are evaluated by Prometheus, but this repository runs
+# no Alertmanager and no receiver: without them an alert is visible on Prometheus's /alerts page and
+# notifies nobody. Routing to an on-call receiver is a production prerequisite
+# (docs/security/F02_OWNER_APPROVAL.md, residual risks). Tested with promtool:
+# infrastructure/monitoring/prometheus/rules/atlas-isolation.test.yml.
+groups:
+  - name: atlas-tenant-isolation
+    rules:
+      - alert: AtlasCrossIssuerProbing
+        # A principal keeps asking for issuers it cannot access (answered 404, ADR-032). Each refusal
+        # is on the platform audit chain with the actor and the issuer asked for.
+        expr: sum by (service) (increase(atlas_access_denied_total{reason="tenant-not-accessible"}[10m])) >= 10
+        labels:
+          severity: warning
+          area: tenant-isolation
+        annotations:
+          summary: '{{ $labels.service }}: {{ $value }} cross-issuer requests refused in 10 minutes'
+          runbook: 'Find the actor in the platform audit chain (action access.denied, reason tenant-not-accessible); suspend the account if it is probing.'
+
+      - alert: AtlasServiceCallerNotAllowed
+        # A service presented a valid token for a route it may not call: a misconfiguration or a
+        # compromised service probing laterally (security.calls, upstream-service.ts).
+        expr: sum by (service) (increase(atlas_access_denied_total{reason="caller-not-allowed"}[10m])) > 0
+        labels:
+          severity: critical
+          area: tenant-isolation
+        annotations:
+          summary: '{{ $labels.service }} refused a service caller that is not allowed'
+          runbook: 'The access-denied audit entry names the calling client; treat that service as suspect until explained.'
+
+      - alert: AtlasPlatformScopeByUnexpectedProcess
+        # Only the platform processes and custody-service hold a platform login (D-9, ADR-042). The
+        # database refuses everyone else, so a declaration seen elsewhere means that boundary failed.
+        expr: sum by (service, reason) (increase(atlas_platform_scope_declared_total{service!~"issuer-platform-service|identity-platform-service|audit-platform-service|custody-service"}[5m])) > 0
+        labels:
+          severity: critical
+          area: tenant-isolation
+        annotations:
+          summary: '{{ $labels.service }} declared platform-wide scope ({{ $labels.reason }})'
+          runbook: 'Stop the service, check which database login it holds (its configuration must not contain PLATFORM_DATABASE_URL), and review platform_access_log.'
+
+      - alert: AtlasNonRoutinePlatformAccess
+        # A person (or an operator action) used platform-wide access: every committed use is also in
+        # <schema>.platform_access_log with actor, reason and correlation id.
+        expr: sum by (service, reason) (increase(atlas_platform_scope_declared_total{routine="false"}[5m])) > 0
+        labels:
+          severity: info
+          area: privileged-access
+        annotations:
+          summary: '{{ $labels.service }}: platform-wide access for {{ $labels.reason }}'
+          runbook: 'Confirm the actor in platform_access_log is expected; no action if it matches a known task.'
+
+      - alert: AtlasNonRoutinePlatformAccessVolume
+        # Many platform-wide reads in an hour look like bulk extraction across issuers.
+        expr: sum by (service, reason) (increase(atlas_platform_scope_declared_total{routine="false"}[1h])) > 50
+        labels:
+          severity: warning
+          area: privileged-access
+        annotations:
+          summary: '{{ $labels.service }}: {{ $value }} platform-wide accesses for {{ $labels.reason }} in an hour'
+          runbook: 'Group platform_access_log by actor for the last hour; suspend the account if the volume is not explained.'
+
+      - alert: AtlasDeadLetterReplayed
+        # One person can replay (ADR-039 slice A; two-person approval is slice B). Every replay is
+        # audited; this makes each one visible to a second person after the fact.
+        expr: sum(increase(atlas_http_request_duration_seconds_count{service="custody-service",route="/v1/dead-letters/replays",method="POST",status_code="200"}[5m])) > 0
+        labels:
+          severity: warning
+          area: privileged-access
+        annotations:
+          summary: 'Dead letters were replayed by one person'
+          runbook: 'Review the replay in ops.dead_letter_replay and the audit trail (messaging.dead-letter.replay-requested): operator, reason, owner.'

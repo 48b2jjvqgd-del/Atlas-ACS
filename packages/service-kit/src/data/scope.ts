@@ -96,6 +96,35 @@ export const platformReasons = [
 ] as const;
 export type PlatformReason = (typeof platformReasons)[number];
 
+/**
+ * Reasons catalogued as routine (`routine = true` in each schema's platform_access_reason): background
+ * work that declares scope continuously. Every other reason is an operator- or user-initiated
+ * platform-wide access and is worth an alert (ADR-042 monitoring; infrastructure/monitoring).
+ */
+export const routinePlatformReasons: ReadonlySet<PlatformReason> = new Set<PlatformReason>([
+  'outbox.relay',
+  'denial.platform-chain',
+  'offboarding.due-scan',
+  'principal.resolve',
+  'idp.event-sync',
+  'invitation.due-scan',
+  'audit.append',
+  'dead-letter.ingest',
+]);
+
+type PlatformScopeObserver = (event: { reason: PlatformReason; schema: string }) => void;
+let platformScopeObserver: PlatformScopeObserver | undefined;
+
+/**
+ * Registers the process's observer of platform-wide declarations (one per process; the runtime sets
+ * it to a metric). Called after the database accepted a declaration, whether or not the transaction
+ * later commits; the database's platform_access_log records the committed ones. Never throws into
+ * the caller.
+ */
+export function observePlatformScope(observer: PlatformScopeObserver | undefined): void {
+  platformScopeObserver = observer;
+}
+
 /** What a platform-wide declaration records (never credentials, tokens or personal data). */
 export interface PlatformDeclaration {
   reason: PlatformReason;
@@ -202,6 +231,11 @@ export async function declarePlatformContext(
       declaration.tenantId === undefined ? null : tenantIdSchema.parse(declaration.tenantId),
     ],
   );
+  try {
+    platformScopeObserver?.({ reason: declaration.reason, schema });
+  } catch {
+    /* monitoring must never break the declaring transaction */
+  }
 }
 
 /** The database refuses an uncatalogued reason too; this fails before a connection is used. */
