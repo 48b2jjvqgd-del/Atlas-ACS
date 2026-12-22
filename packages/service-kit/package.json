@@ -31,9 +31,9 @@
     "@atlas/schemas": "workspace:*",
     "@atlas/security": "workspace:*",
     "@atlas/shared": "workspace:*",
-    "@fastify/helmet": "^13.2.0",
+    "@fastify/helmet": "^13.2.1",
     "amqplib": "^2.2.1",
-    "fastify": "^5.12.8",
+    "fastify": "^5.12.10",
     "ioredis": "^6.0.0",
     "jose": "^6.2.13",
     "pg": "^8.23.1"
