@@ -827,6 +827,23 @@ ones above.
 
 None in force (`scripts/audit-exceptions.json` lists no exceptions).
 
+### Package-manager advisories
+
+The audit gate covers the project's dependencies, not the package manager or the tools CI uses to
+install it.
+
+- **GHSA-jg5c-8mvg-5wph (critical, pnpm 12.0.0 up to 12.10.0; published 2026-12-22).** With the global
+  virtual store, a dependency's manifest `version` could make pnpm write files outside the store. The
+  project's pnpm (12.16.1, `packageManager`) is patched, and installs with a per-project virtual store
+  and a frozen lockfile. **The exposure was in CI's bootstrap:** `pnpm/action-setup` v6.1.0 first ran
+  its bundled pnpm 12.3.4, which installed the project's pnpm into a global virtual store from the
+  registry. That is the vulnerable path, although only for pnpm's own packages. Remediated on
+  2026-12-25: every job pins `pnpm/action-setup` v6.1.1 (`73e46992`, signed; bundles pnpm 12.17.0).
+  `pnpm-workspace.yaml` states `virtualStoreType: project`, and `scripts/check-pnpm-install.mjs` in the
+  Quality job fails if the installing pnpm is in an affected range, if the effective store type is not
+  `project` (an environment variable can override the file), or if `node_modules/.pnpm` is not a real
+  directory. No application dependency changed.
+
 ### Removed exceptions
 
 | Advisory                              | Accepted   | Removed    | Reason                                                                                                                                                                                                                                                                                                                                                                                                                                                      |

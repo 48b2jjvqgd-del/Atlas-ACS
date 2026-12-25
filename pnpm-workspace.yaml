@@ -11,6 +11,11 @@ allowBuilds:
   # protobufjs (via OpenTelemetry) runs an optional postinstall that is not needed at runtime.
   protobufjs: false
 
+# Every project keeps its own virtual store in node_modules/.pnpm (pnpm's default, stated so a
+# config change cannot switch it silently). GHSA-jg5c-8mvg-5wph (pnpm 12.0.0 to 12.9.x) let a
+# dependency write outside the global virtual store; this project never uses that store.
+virtualStoreType: project
+
 # Security pins (ADR-020). Each entry is exact, scoped to the range its dependents declare, and is
 # removed once the dependents' normal resolution reaches a fixed version.
 #   cross-spawn: GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh (high) fixed in 7.1.0 and
