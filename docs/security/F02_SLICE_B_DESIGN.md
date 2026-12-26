@@ -104,6 +104,16 @@ reasons containing quotes, backslashes, non-ASCII and astral characters. **AM-04
 published vectors and the 100-million-line number file) is therefore not needed for this shape**; this is a
 narrowing of AM-04 that the independent reviewer must accept or reject.
 
+> **Correction, 25 December 2026.** When this section was written on 22 December, the integration test
+> covered only one plain ASCII reason. The quotes, backslashes, non-ASCII and astral reasons described
+> above were not tested. The test "serialises any accepted reason as RFC 8785 does, and refuses control
+> characters (AM-04 narrowing)" was added on 25 December. It also covers escape-like text, U+00A0, U+2028
+> and U+2029, which RFC 8785 leaves unescaped. It checks that tab, newline, BEL, DEL and U+0085 are refused
+> before any row exists. Two weakening tests detect a lost backslash escape and a lost contract check
+> (`tests/evidence/f02/2026-12-25/am04-mutations.txt`). The other string fields cannot carry anything that
+> needs escaping: `action` is one of two words, `owner` and `request` are UUIDs or `platform`, and
+> `requestedBy` must match `^[A-Za-z0-9._:-]{1,128}$` (a `CHECK`).
+
 ## 5. Functions
 
 All `SECURITY DEFINER`, owned by `atlas_ops_definer`, `search_path` fixed, executed by no login but

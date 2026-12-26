@@ -402,6 +402,57 @@ describe('two-person replay (AM-13)', () => {
     ).rejects.toThrow(/cannot go from executed to approved/);
   });
 
+  it('serialises any accepted reason as RFC 8785 does, and refuses control characters (AM-04 narrowing)', async () => {
+    // The database escapes only `"` and `\`. That is RFC 8785 only if nothing else that needs escaping
+    // can reach it: these reasons exercise everything else a reason may contain.
+    const reasons = [
+      'Quote " and backslash \\ in change 812',
+      'Looks like an escape: \\u0022 and \\n, change 812',
+      'Non-ASCII: café, Zürich, 東京, change 812',
+      'Astral: 𝄞 and 😀 in change 812, outside the BMP',
+      'Solidus / tilde ~ and NBSP in change 812',
+      'Line separator   and paragraph separator   in change 812',
+    ];
+    for (const reason of reasons) {
+      const letter = await held(A);
+      const req = await request(A, [letter.id], 'replay', reason);
+      const [stored] = await admin<{ payload_digest: Buffer }>(
+        'SELECT payload_digest FROM ops.dead_letter WHERE id = $1',
+        [letter.id],
+      );
+      expect(req.canonical, reason).toBe(
+        jcs({
+          action: 'replay',
+          items: [{ deadLetter: letter.id, payloadDigest: stored!.payload_digest.toString('hex') }],
+          owner: A,
+          reason,
+          request: req.id,
+          requestedBy: requester.userId,
+        }),
+      );
+      expect(req.digest, reason).toBe(
+        createHash('sha256').update(req.canonical, 'utf8').digest('hex'),
+      );
+    }
+    // Control characters would need escapes the database does not write: refused before any row exists.
+    const letter = await held(A);
+    for (const reason of [
+      'Tab\there in change 812',
+      'Newline\nin change 812',
+      'Bell\u0007 in change 812',
+      'Delete\u007f in change 812',
+      'Next line\u0085 in change 812',
+    ]) {
+      const response = await call(requester, 'POST', '/v1/dead-letters/requests', {
+        action: 'replay',
+        owner: A,
+        ids: [letter.id],
+        reason,
+      });
+      expect(response.statusCode, JSON.stringify(reason)).toBe(400);
+    }
+  });
+
   it('refuses a person deciding their own request, in the service and declaratively in the database', async () => {
     const letter = await held(A);
     const req = await request(A, [letter.id], 'replay', REASON, third);
