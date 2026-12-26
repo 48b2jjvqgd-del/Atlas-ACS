@@ -9,6 +9,122 @@ for the author, has done counts as that verification.
 
 Updated 21 December 2026 for `security/f02-tenant-isolation` at `23fae32` and the document commits after it.
 
+## Review baseline: `54886cb` (25 December 2026)
+
+**Start here.** This section is the complete index for the review. The sections after it are earlier
+updates, kept as they were written. Where they differ, this section is current.
+
+- **Branch:** `security/f02-tenant-isolation` at **`54886cb`**, pushed. Draft pull request #37 shows it
+  against `main` (`b7baa4a`). It must not be merged until the owner authorises that after this review.
+- **Scope:** everything `git diff origin/main...54886cb` shows: 18 commits and 4 merges, 225 files,
+  +27,344 and −2,189 lines. A trial merge with `main` has no conflicts.
+- **CI at the baseline:** run `51865340477`, all 8 jobs passed (table below).
+- **Commits after the baseline, local and not pushed when this was written:** `705a9c1` (CI only: the
+  patched pnpm bootstrap for GHSA-jg5c-8mvg-5wph) and the commit that adds this section, together with the
+  AM-04 test and its correction. Please review them as well, once they are pushed; each is small.
+
+### Parts and verdicts
+
+Give a verdict for each part: pass, pass with findings, or fail.
+
+| Part                                                   | Commits                                      | Read first                                                                                                                                                                            | Author's tests and weakening evidence                                                                                                                             | Known gaps the author declares                                                                                   |
+| ------------------------------------------------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| **R1** Database tenant isolation                       | `8a1a997`                                    | `database/migrations/*/202612140*`–`202612171*`; `database/src/roles.ts`; SECURITY_MODEL "Tenant isolation"                                                                           | `database-tenant-isolation.test.ts`, `database-security.test.ts`; `tests/evidence/f02/weakening.txt`, `rls-policies.txt`                                          | A service can declare any issuer whose id it knows (ADR-034, outside F-02); the migrator bypasses RLS            |
+| **R2** D-9: platform logins only in platform processes | `8a541c0`, `5f1b37e`, `45b7976`              | `packages/contracts/src/services.ts`; `services/*-platform-service/`; `services/api-gateway/src/upstream-service.ts`; register P1–P14                                                 | `platform-scope.test.ts`; `identity-*` tests; `idp-event-cursor.test.ts`; `tests/evidence/f02/2026-12-22/mutations.txt`                                           | identity-platform-service holds Keycloak `manage-users` (R-2, High, production blocker)                          |
+| **R3** D-15 with F-08 (no account enumeration)         | `8a541c0`, `8979c24`                         | ADR-043 (approved 22 December); `invitations` and identity-service conflict resolution in `8979c24`                                                                                   | `invitations`, `issuer-role-ceiling` tests                                                                                                                        | Shared-member inference when disabling is refused (R-8, accepted for development)                                |
+| **R4** Dead-letter custody, slice A and hardening      | `5961b37`, `23fae32`, `03bdc37`, `3573568`   | [F02_DEAD_LETTER_CUSTODY.md](F02_DEAD_LETTER_CUSTODY.md); ADR-039 "Slice A" and deviations (D-19, D-20, D-21); `ops/20261217091000`, `ops/20261221090000`                             | `dead-letter-custody.test.ts`, `topology.test.ts`, `compose-secrets.test.mjs`; `tests/evidence/f02/dead-letter-mutations.txt`; `preflight.json`                   | Broker administrator credential (D-19); custody-service holds both logins (D-20)                                 |
+| **R5** Slice B increment B1                            | `5443151`, `34751f7`                         | [F02_SLICE_B_DESIGN.md](F02_SLICE_B_DESIGN.md); `ops/20261222090000_custody-two-person-approval.sql`; `services/custody-service/src/requests.ts`                                      | `dead-letter-approval.test.ts` (21 tests); `tests/evidence/f02/2026-12-22/slice-b-mutations.txt` (11, one survived and was fixed); `slice-b-integration-full.txt` | B2 not built; freshness limit undecided (B-1); a compromised custody-service can assert any identity (R-01/R-10) |
+| **R6** VK-4 sign-out revocation                        | `203f485`, `54886cb`                         | [VK4_REMEDIATION_REVIEW.md](VK4_REMEDIATION_REVIEW.md); the [14 December findings](reviews/2026-12-14-VK4-D12-INDEPENDENT-REVIEW-FINDINGS.md); `services/api-gateway/src/sessions.ts` | `gateway-session-revocation.test.ts`, `gateway-audit-defects.test.ts` (29, CI job with a skip guard); `tests/evidence/gateway/`                                   | Residuals (a)–(d), accepted for development (D-17); D-18 production Valkey open; (d) not tested                  |
+| **R7** AM-04, canonical form (narrowed)                | `34751f7` and the commit adding this section | "AM-04 in detail" below                                                                                                                                                               | `tests/evidence/f02/2026-12-25/am04-mutations.txt`                                                                                                                | **Needs your acceptance of the narrowing**                                                                       |
+| **R8** Monitoring and alert routing                    | `0ad716a`, `df94a51`                         | `infrastructure/monitoring/`; `packages/observability/src/metrics.ts`                                                                                                                 | promtool rule tests (`atlas-isolation`, `atlas-custody`); amtool route tests in CI                                                                                | **Not operational**: no receiver has a destination (owner decision B-2)                                          |
+| **R9** D-12 RabbitMQ 4.4.1 pin                         | `203f485`                                    | [F02_S0_RABBITMQ_DIGEST.md](F02_S0_RABBITMQ_DIGEST.md)                                                                                                                                | `tests/evidence/rabbitmq/4.4.1-management-alpine/SHA256SUMS`                                                                                                      | Approved for development and test only; not a production approval                                                |
+| **R10** Merges                                         | `eab14ac`, `8979c24`, `1487b76`, `9f074e4`   | `git show --cc <merge>`                                                                                                                                                               | —                                                                                                                                                                 | Confirm no change beyond the conflict resolution in `8979c24`                                                    |
+
+### AM-04 in detail
+
+AM-04 in [SECURITY_MODEL.md](SECURITY_MODEL.md) asks for a general RFC 8785 library: published vectors, an
+oracle, and the number file. Slice B does not use one. The database writes the canonical text itself, in
+`ops.privileged_request_canonical`, and a `CHECK` ties the stored text to the columns (AM-05). The author
+argues that a general library is not needed, for three reasons:
+
+1. **No numbers.** Every value is a string or an array, so the hard part of RFC 8785, number serialisation,
+   never occurs.
+2. **Keys.** All keys are fixed ASCII names, written in sorted order.
+3. **Strings.** RFC 8785 serialises strings as ECMAScript `JSON.stringify` does. That escapes `"`, `\` and
+   U+0000 to U+001F, and nothing else. `ops.jcs_string` escapes only `"` and `\`. It can do so safely
+   because control characters cannot reach it:
+   - **reasons** are refused if they contain Unicode `Cc`, by the contract and by the database
+     (`[[:cntrl:]]`);
+   - **`requestedBy`** must match `^[A-Za-z0-9._:-]{1,128}$`;
+   - **the other fields** are UUIDs, `platform`, or one of two action words.
+
+   PostgreSQL text cannot hold lone surrogates.
+
+Evidence: the test "serialises any accepted reason as RFC 8785 does, and refuses control characters" compares
+the database's text with a `JSON.stringify`-based serialisation. It covers quotes, backslashes, escape-like
+text, non-ASCII, astral characters, U+00A0, U+2028 and U+2029. It also checks that tab, newline, BEL, DEL and
+U+0085 are refused with 400 before any row exists. Two weakening tests detect a lost backslash escape and a
+lost contract check. **Correction:** the design stated this coverage on 22 December, before the test existed.
+The test was added on 25 December, and a dated correction is in the design.
+
+Please decide whether the narrowing is acceptable. If not, the fix is a vetted library together with the
+published vectors.
+
+### Acceptance gates (ADR-039) touched by slice B increment B1
+
+None is recorded as passed. The ninth-pass definitions are not in the repository yet (owner decision B-4), so
+please judge these gates against SECURITY_MODEL's matrix.
+
+| Gate                              | B1 claims                                                    | Main tests                                                                              |
+| --------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| AM-03                             | 24 h and 4 h windows, from the database clock                | "refuses a decision after 24 hours…", "gives an approval at most four hours…"           |
+| AM-04                             | Narrowed (above)                                             | AM-04 test                                                                              |
+| AM-05                             | Digest bound to columns by `CHECK`                           | "makes the request immutable…", "refuses an approval of anything but the exact digest…" |
+| AM-13                             | Two people for replay and discard; one decision per person   | "refuses a person deciding their own request…"                                          |
+| AM-14                             | Only partly: the freshness limit is undecided (B-1)          | "needs a recent sign-in…" (with a 300 s test value)                                     |
+| AM-06, AM-07, AM-15, AM-18, AM-22 | Not claimed: increment B2 ([F02_B2_PLAN.md](F02_B2_PLAN.md)) | —                                                                                       |
+
+### CI at the baseline: run `51865340477` on `54886cb`
+
+| Job                                               | Result | Tests                                                               |
+| ------------------------------------------------- | ------ | ------------------------------------------------------------------- |
+| Quality (format, lint, types, unit, build, smoke) | pass   | unit 426/426, smoke 21/21                                           |
+| Integration (PostgreSQL, Valkey, RabbitMQ)        | pass   | 308 passed, 29 skipped (the VK-4 files, which run in their own job) |
+| Session revocation (VK-4)                         | pass   | 29/29, 0 skipped; the job fails if any is skipped                   |
+| Full stack (system and browser)                   | pass   | system 50/50, browser 5/5                                           |
+| Portal E2E                                        | pass   | 31 passed, 5 skipped (viewport-conditional by design)               |
+| Alert rules                                       | pass   | promtool and amtool                                                 |
+| Container builds and Compose validation           | pass   | —                                                                   |
+| Dependency audit                                  | pass   | gate: no unexcepted high or critical advisory                       |
+
+The run before, `50945235939` on `5c0be4a`, failed: the VK-4 test "an active session still slides its idle
+expiry" asserted on the millisecond. It was fixed by `54886cb`. Please check that the fix did not weaken it.
+The new assertion requires the slide to restore a shortened TTL to about the full idle TTL.
+
+### How to reproduce
+
+Follow `.github/workflows/ci.yml`: a machine with Docker and Node 24 is enough. In brief:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm test:smoke
+# Isolated infrastructure (choose COMPOSE_PROJECT_NAME and ports if another stack runs)
+docker compose up -d postgres valkey rabbitmq && pnpm db:provision && pnpm db:migrate
+pnpm exec vitest run --project integration
+# VK-4 on a disposable Valkey, as the session-revocation job does
+ATLAS_DEFECT_VALKEY_URL=redis://:<password>@127.0.0.1:16399/0 pnpm exec vitest run --project integration \
+  tests/integration/gateway-session-revocation.test.ts tests/integration/gateway-audit-defects.test.ts
+# Weakening tests (they restore every file byte for byte)
+python3 tests/evidence/f02/2026-12-22/slice-b-mutations.py
+python3 tests/evidence/f02/2026-12-25/am04-mutations.py
+```
+
+### What not to rely on
+
+The author ran every result in this package, and an assistant working for the author wrote it. Neither is
+independent assurance. The only independent review so far, on 14 December, covered VK-4 and D-12 only, as they
+stood that day. Please record your own runs, in a new document (see "Recording the result").
+
 ## Update, 22 December 2026 (later): pushed, PR #38 merged, slice B B1 added
 
 The six commits listed in the next section were pushed on the owner's authorisation (C1). The remote branch is at `a33c2f8`, and
