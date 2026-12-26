@@ -11,6 +11,9 @@ const SERVICE = {
   issuer: process.env.SYSTEM_TEST_ISSUER_URL ?? 'http://127.0.0.1:4008',
   identity: process.env.SYSTEM_TEST_IDENTITY_URL ?? 'http://127.0.0.1:4010',
   audit: process.env.SYSTEM_TEST_AUDIT_URL ?? 'http://127.0.0.1:4012',
+  identityPlatform: process.env.SYSTEM_TEST_IDENTITY_PLATFORM_URL ?? 'http://127.0.0.1:4014',
+  auditPlatform: process.env.SYSTEM_TEST_AUDIT_PLATFORM_URL ?? 'http://127.0.0.1:4015',
+  issuerPlatform: process.env.SYSTEM_TEST_ISSUER_PLATFORM_URL ?? 'http://127.0.0.1:4013',
 };
 
 async function serviceToken(
@@ -66,8 +69,10 @@ describe('service-to-service security', () => {
   it('rejects unauthenticated service requests', async () => {
     for (const [base, path] of [
       [SERVICE.issuer, '/v1/tenants'],
-      [SERVICE.identity, '/v1/internal/principals/anyone'],
-      [SERVICE.audit, '/v1/audit/events'],
+      [SERVICE.identity, `/v1/tenants/${NORTHSTAR}/users`],
+      [SERVICE.identityPlatform, '/v1/internal/principals/anyone'],
+      [SERVICE.audit, `/v1/tenants/${NORTHSTAR}/audit/events`],
+      [SERVICE.auditPlatform, '/v1/audit/events'],
     ] as const) {
       const response = await call(base, path);
       expect(response.status, path).toBe(401);
@@ -125,6 +130,86 @@ describe('service-to-service security', () => {
     ).toBe(403);
   });
 
+  it('keeps the privileged issuer and audit processes out of reach of every service but the gateway (D-9)', async () => {
+    // Above all the service beside each: compromising it must not give a way to the platform login.
+    for (const [platform, beside, base, path] of [
+      ['issuer-platform-service', 'issuer-service', SERVICE.issuerPlatform, '/v1/tenants'],
+      ['audit-platform-service', 'audit-service', SERVICE.auditPlatform, '/v1/audit/events'],
+    ] as const) {
+      for (const caller of ['issuer-service', 'identity-service', 'audit-service'])
+        expect(await serviceToken(caller, platform), `${caller} → ${platform}`).toMatchObject({
+          status: 400,
+          error: 'invalid_scope',
+        });
+      // A token for the service beside it is not accepted there either, whoever holds it.
+      const forBeside = await serviceToken('api-gateway', beside);
+      expect(
+        (await call(base, path, { authorization: `Bearer ${forBeside.token}` })).status,
+        platform,
+      ).toBe(401);
+      // The gateway may call it, but only on behalf of a signed-in user.
+      const gateway = await serviceToken('api-gateway', platform);
+      expect(gateway.status).toBe(200);
+      const response = await call(base, path, { authorization: `Bearer ${gateway.token}` });
+      expect(response.status).toBe(401);
+      expect(response.body.detail).toBe('User token required');
+    }
+  });
+
+  it('lets a service resolve a principal, and do nothing else, at the privileged identity process', async () => {
+    const subject = '5ab00000-0000-4000-8000-000000000001';
+    for (const caller of ['identity-service', 'issuer-service', 'audit-service']) {
+      const { token } = await serviceToken(caller, 'identity-platform-service');
+      const authorization = `Bearer ${token}`;
+      expect(
+        (
+          await call(SERVICE.identityPlatform, `/v1/internal/principals/${subject}`, {
+            authorization,
+          })
+        ).status,
+        caller,
+      ).toBe(200);
+      expect(
+        (await call(SERVICE.identityPlatform, '/v1/identity/platform-users', { authorization }))
+          .status,
+        caller,
+      ).toBe(403);
+    }
+  });
+
+  it('gives identity-service no administration rights at the identity provider', async () => {
+    const admin = async (caller: string) => {
+      const response = await fetch(`${KEYCLOAK}/realms/atlas/protocol/openid-connect/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'client_credentials',
+          client_id: `atlas-svc-${caller}`,
+          client_secret:
+            process.env[`KEYCLOAK_CLIENT_SECRET_${caller.replaceAll('-', '_').toUpperCase()}`]!,
+        }),
+      });
+      const { access_token: token } = (await response.json()) as { access_token: string };
+      return (
+        await fetch(`${KEYCLOAK}/admin/realms/atlas/users?max=1`, {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).status;
+    };
+    expect(await admin('identity-platform-service')).toBe(200);
+    for (const caller of ['identity-service', 'audit-platform-service', 'api-gateway'])
+      expect(await admin(caller), caller).toBe(403);
+  });
+
+  it('lists every issuer for a platform reader and only their own for an issuer user', async () => {
+    const platform = await (await signedIn('platform.admin@atlas.test')).api('GET', '/v1/tenants');
+    expect(platform.status).toBe(200);
+    expect(platform.body.data.length).toBeGreaterThan(1);
+    const own = await (await signedIn('admin@northstar.test')).api('GET', '/v1/tenants');
+    expect(own.status).toBe(200);
+    expect(own.body.data.map((tenant: { id: string }) => tenant.id)).toEqual([NORTHSTAR]);
+  });
+
   it('requires a user token on user routes even with a valid service token', async () => {
     const token = await serviceToken('api-gateway', 'issuer-service');
     const response = await call(SERVICE.issuer, '/v1/tenants', {
@@ -135,7 +220,7 @@ describe('service-to-service security', () => {
 
   it('never forwards a non-canonical path to a service with the gateway’s identity', async () => {
     // Directly at the gateway (no nginx in front to normalise the path): a signed-in issuer user
-    // tries to reach identity-service's service-only principal lookup, which accepts the gateway.
+    // tries to reach identity-platform-service's service-only principal lookup, which accepts the gateway.
     const user = await signedIn('support@meridian.test');
     const host = new URL(PORTAL).host;
     const cookie = [...user.cookies]

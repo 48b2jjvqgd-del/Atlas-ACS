@@ -31,20 +31,19 @@ x-service: &service
   # Not Keycloak: services reach it lazily (signing keys on first verification, sign-in on demand),
   # so they start alongside it instead of waiting ~40 s for it to become healthy.
 
-# Shared by every service. Each service adds its own DATABASE_URL (its own least-privilege role)
-# and, if it calls other services, its own SERVICE_CLIENT_SECRET.
+# Shared by every service, so it holds no credential. Each service adds its own DATABASE_URL (its own
+# least-privilege role), RABBITMQ_URL (its own broker user, ADR-039), VALKEY_URL and, if it calls
+# other services, SERVICE_CLIENT_SECRET, and only those it uses.
 x-service-env: &service-env
   ATLAS_ENV: ${ATLAS_ENV:-development}
   LOG_LEVEL: ${LOG_LEVEL:-info}
   LOG_PRETTY: 'false'
   HOST: 0.0.0.0
-  VALKEY_URL: redis://:${VALKEY_PASSWORD:?run pnpm setup:env}@valkey:6379/0
-  RABBITMQ_URL: amqp://${RABBITMQ_USER:-atlas}:${RABBITMQ_PASSWORD:?run pnpm setup:env}@rabbitmq:5672
   # Tokens carry the public issuer (what browsers see); services fetch keys over the back channel.
   OIDC_ISSUER_URL: ${KEYCLOAK_PUBLIC_URL:-http://localhost:8180}/realms/atlas
   OIDC_INTERNAL_URL: http://keycloak:8080/realms/atlas
   OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-  ATLAS_SERVICE_URLS: api-gateway=http://api-gateway:4000,acs-core=http://acs-core:4001,protocol=http://protocol:4002,visa-adapter=http://visa-adapter:4003,mastercard-adapter=http://mastercard-adapter:4004,fraud-engine=http://fraud-engine:4005,compliance-engine=http://compliance-engine:4006,challenge-engine=http://challenge-engine:4007,issuer-service=http://issuer-service:4008,cardholder-service=http://cardholder-service:4009,identity-service=http://identity-service:4010,reporting-service=http://reporting-service:4011,audit-service=http://audit-service:4012
+  ATLAS_SERVICE_URLS: api-gateway=http://api-gateway:4000,acs-core=http://acs-core:4001,protocol=http://protocol:4002,visa-adapter=http://visa-adapter:4003,mastercard-adapter=http://mastercard-adapter:4004,fraud-engine=http://fraud-engine:4005,compliance-engine=http://compliance-engine:4006,challenge-engine=http://challenge-engine:4007,issuer-service=http://issuer-service:4008,cardholder-service=http://cardholder-service:4009,identity-service=http://identity-service:4010,reporting-service=http://reporting-service:4011,audit-service=http://audit-service:4012,issuer-platform-service=http://issuer-platform-service:4013,identity-platform-service=http://identity-platform-service:4014,audit-platform-service=http://audit-platform-service:4015,custody-service=http://custody-service:4016
 
 services:
   # ---------------------------------------------------------------- infrastructure
@@ -95,14 +94,24 @@ services:
       start_interval: 1s
 
   rabbitmq:
-    image: rabbitmq:4.4.0-management-alpine
+    # 4.4.1, pinned by its multi-platform index digest: owner decision D-12 (13 December 2026).
+    # See docs/security/F02_S0_RABBITMQ_DIGEST.md. Not a production deployment approval.
+    image: rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a
     restart: unless-stopped
     hostname: atlas-rabbitmq
     environment:
       # Not RABBITMQ_DEFAULT_*: the broker ignores those when it loads definitions at boot.
-      # The healthcheck (ensure-user.sh) creates this user instead.
+      # The healthcheck (ensure-user.sh) creates the users instead. This one is the administrator,
+      # for operators and tests; no service is given it.
       ATLAS_RABBITMQ_USER: ${RABBITMQ_USER:-atlas}
       ATLAS_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?run pnpm setup:env}
+      RABBITMQ_PASSWORD_API_GATEWAY: ${RABBITMQ_PASSWORD_API_GATEWAY:?run pnpm setup:env}
+      RABBITMQ_PASSWORD_ISSUER_PLATFORM_SERVICE: ${RABBITMQ_PASSWORD_ISSUER_PLATFORM_SERVICE:?run pnpm setup:env}
+      RABBITMQ_PASSWORD_IDENTITY_PLATFORM_SERVICE: ${RABBITMQ_PASSWORD_IDENTITY_PLATFORM_SERVICE:?run pnpm setup:env}
+      RABBITMQ_PASSWORD_AUDIT_PLATFORM_SERVICE: ${RABBITMQ_PASSWORD_AUDIT_PLATFORM_SERVICE:?run pnpm setup:env}
+      RABBITMQ_PASSWORD_CUSTODY_SERVICE: ${RABBITMQ_PASSWORD_CUSTODY_SERVICE:?run pnpm setup:env}
+      RABBITMQ_PASSWORD_ACS_CORE: ${RABBITMQ_PASSWORD_ACS_CORE:?run pnpm setup:env}
+      RABBITMQ_PASSWORD_REPORTING_SERVICE: ${RABBITMQ_PASSWORD_REPORTING_SERVICE:?run pnpm setup:env}
     ports:
       - '127.0.0.1:5672:5672'
       - '127.0.0.1:15672:15672'
@@ -111,11 +120,13 @@ services:
       - ./infrastructure/docker/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - ./infrastructure/docker/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-atlas.conf:ro
       - ./infrastructure/docker/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./infrastructure/docker/rabbitmq/service-users.txt:/etc/rabbitmq/atlas-service-users.txt:ro
       - ./infrastructure/docker/rabbitmq/ensure-user.sh:/usr/local/bin/atlas-ensure-user:ro
     healthcheck:
       test: ['CMD', 'sh', '/usr/local/bin/atlas-ensure-user']
       interval: 10s
-      timeout: 10s
+      # The first run creates every user, which takes several seconds.
+      timeout: 90s
       retries: 20
       start_period: 60s
       start_interval: 2s
@@ -144,6 +155,7 @@ services:
     ports: ['127.0.0.1:9090:9090']
     volumes:
       - ./infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/monitoring/prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     healthcheck:
       test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:9090/-/ready']
@@ -204,6 +216,10 @@ services:
       KEYCLOAK_CLIENT_SECRET_IDENTITY_SERVICE: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_SERVICE:?run pnpm setup:env}
       KEYCLOAK_CLIENT_SECRET_ISSUER_SERVICE: ${KEYCLOAK_CLIENT_SECRET_ISSUER_SERVICE:?run pnpm setup:env}
       KEYCLOAK_CLIENT_SECRET_AUDIT_SERVICE: ${KEYCLOAK_CLIENT_SECRET_AUDIT_SERVICE:?run pnpm setup:env}
+      KEYCLOAK_CLIENT_SECRET_ISSUER_PLATFORM_SERVICE: ${KEYCLOAK_CLIENT_SECRET_ISSUER_PLATFORM_SERVICE:?run pnpm setup:env}
+      KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE:?run pnpm setup:env}
+      KEYCLOAK_CLIENT_SECRET_AUDIT_PLATFORM_SERVICE: ${KEYCLOAK_CLIENT_SECRET_AUDIT_PLATFORM_SERVICE:?run pnpm setup:env}
+      KEYCLOAK_CLIENT_SECRET_CUSTODY_SERVICE: ${KEYCLOAK_CLIENT_SECRET_CUSTODY_SERVICE:?run pnpm setup:env}
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
       KC_DB_USERNAME: ${POSTGRES_USER:-atlas}
@@ -266,6 +282,12 @@ services:
       DB_PASSWORD_IDENTITY_SERVICE: ${DB_PASSWORD_IDENTITY_SERVICE:?run pnpm setup:env}
       DB_PASSWORD_REPORTING_SERVICE: ${DB_PASSWORD_REPORTING_SERVICE:?run pnpm setup:env}
       DB_PASSWORD_AUDIT_SERVICE: ${DB_PASSWORD_AUDIT_SERVICE:?run pnpm setup:env}
+      DB_PASSWORD_CUSTODY_SERVICE: ${DB_PASSWORD_CUSTODY_SERVICE:?run pnpm setup:env}
+      # Platform logins (D-9, ADR-042): the only logins that may declare platform-wide scope.
+      DB_PASSWORD_ISSUER_SERVICE_PLATFORM: ${DB_PASSWORD_ISSUER_SERVICE_PLATFORM:?run pnpm setup:env}
+      DB_PASSWORD_IDENTITY_SERVICE_PLATFORM: ${DB_PASSWORD_IDENTITY_SERVICE_PLATFORM:?run pnpm setup:env}
+      DB_PASSWORD_AUDIT_SERVICE_PLATFORM: ${DB_PASSWORD_AUDIT_SERVICE_PLATFORM:?run pnpm setup:env}
+      DB_PASSWORD_CUSTODY_SERVICE_PLATFORM: ${DB_PASSWORD_CUSTODY_SERVICE_PLATFORM:?run pnpm setup:env}
     depends_on:
       postgres:
         condition: service_healthy
@@ -284,6 +306,8 @@ services:
     environment:
       <<: *service-env
       PORT: 4000
+      RABBITMQ_URL: amqp://atlas_api_gateway:${RABBITMQ_PASSWORD_API_GATEWAY:?run pnpm setup:env}@rabbitmq:5672
+      VALKEY_URL: redis://:${VALKEY_PASSWORD:?run pnpm setup:env}@valkey:6379/0
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_API_GATEWAY:?run pnpm setup:env}
       # Codespaces: GitHub's port forwarding presents the browser's Origin as https://localhost:<port>,
       # so a Codespace .env adds it here. Writes still need the session's CSRF token.
@@ -309,6 +333,8 @@ services:
     environment:
       <<: *service-env
       PORT: 4001
+      RABBITMQ_URL: amqp://atlas_acs_core:${RABBITMQ_PASSWORD_ACS_CORE:?run pnpm setup:env}@rabbitmq:5672
+      VALKEY_URL: redis://:${VALKEY_PASSWORD:?run pnpm setup:env}@valkey:6379/0
       DATABASE_URL: postgres://atlas_acs_core:${DB_PASSWORD_ACS_CORE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
     ports: ['127.0.0.1:4001:4001']
 
@@ -403,6 +429,7 @@ services:
       <<: *service-env
       PORT: 4007
       DATABASE_URL: postgres://atlas_challenge_engine:${DB_PASSWORD_CHALLENGE_ENGINE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      VALKEY_URL: redis://:${VALKEY_PASSWORD:?run pnpm setup:env}@valkey:6379/0
     ports: ['127.0.0.1:4007:4007']
 
   issuer-service:
@@ -417,10 +444,30 @@ services:
     image: atlas-acs/issuer-service:local
     environment:
       <<: *service-env
+      # No platform database login, broker or cache credential (D-9): see issuer-platform-service.
       PORT: 4008
       DATABASE_URL: postgres://atlas_issuer_service:${DB_PASSWORD_ISSUER_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_ISSUER_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4008:4008']
+
+  # The only holder of issuer-service's platform database login (D-9, ADR-042).
+  issuer-platform-service:
+    <<: *service
+    build:
+      {
+        context: .,
+        dockerfile: infrastructure/docker/service.Dockerfile,
+        target: service,
+        args: { SERVICE: issuer-platform-service },
+      }
+    image: atlas-acs/issuer-platform-service:local
+    environment:
+      <<: *service-env
+      PORT: 4013
+      RABBITMQ_URL: amqp://atlas_issuer_platform_service:${RABBITMQ_PASSWORD_ISSUER_PLATFORM_SERVICE:?run pnpm setup:env}@rabbitmq:5672
+      PLATFORM_DATABASE_URL: postgres://atlas_issuer_service_platform:${DB_PASSWORD_ISSUER_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_ISSUER_PLATFORM_SERVICE:?run pnpm setup:env}
+    ports: ['127.0.0.1:4013:4013']
 
   cardholder-service:
     <<: *service
@@ -450,10 +497,30 @@ services:
     image: atlas-acs/identity-service:local
     environment:
       <<: *service-env
+      # No platform database login, broker or cache credential (D-9): see identity-platform-service.
       PORT: 4010
       DATABASE_URL: postgres://atlas_identity_service:${DB_PASSWORD_IDENTITY_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4010:4010']
+
+  # The only holder of identity-service's platform database login (D-9, ADR-042).
+  identity-platform-service:
+    <<: *service
+    build:
+      {
+        context: .,
+        dockerfile: infrastructure/docker/service.Dockerfile,
+        target: service,
+        args: { SERVICE: identity-platform-service },
+      }
+    image: atlas-acs/identity-platform-service:local
+    environment:
+      <<: *service-env
+      PORT: 4014
+      RABBITMQ_URL: amqp://atlas_identity_platform_service:${RABBITMQ_PASSWORD_IDENTITY_PLATFORM_SERVICE:?run pnpm setup:env}@rabbitmq:5672
+      PLATFORM_DATABASE_URL: postgres://atlas_identity_service_platform:${DB_PASSWORD_IDENTITY_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE:?run pnpm setup:env}
+    ports: ['127.0.0.1:4014:4014']
 
   reporting-service:
     <<: *service
@@ -468,6 +535,7 @@ services:
     environment:
       <<: *service-env
       PORT: 4011
+      RABBITMQ_URL: amqp://atlas_reporting_service:${RABBITMQ_PASSWORD_REPORTING_SERVICE:?run pnpm setup:env}@rabbitmq:5672
       DATABASE_URL: postgres://atlas_reporting_service:${DB_PASSWORD_REPORTING_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
     ports: ['127.0.0.1:4011:4011']
 
@@ -483,10 +551,50 @@ services:
     image: atlas-acs/audit-service:local
     environment:
       <<: *service-env
+      # No platform database login, broker or cache credential (D-9): see audit-platform-service.
       PORT: 4012
       DATABASE_URL: postgres://atlas_audit_service:${DB_PASSWORD_AUDIT_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
       SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_AUDIT_SERVICE:?run pnpm setup:env}
     ports: ['127.0.0.1:4012:4012']
+
+  # The only holder of audit-service's platform database login (D-9, ADR-042).
+  audit-platform-service:
+    <<: *service
+    build:
+      {
+        context: .,
+        dockerfile: infrastructure/docker/service.Dockerfile,
+        target: service,
+        args: { SERVICE: audit-platform-service },
+      }
+    image: atlas-acs/audit-platform-service:local
+    environment:
+      <<: *service-env
+      PORT: 4015
+      RABBITMQ_URL: amqp://atlas_audit_platform_service:${RABBITMQ_PASSWORD_AUDIT_PLATFORM_SERVICE:?run pnpm setup:env}@rabbitmq:5672
+      PLATFORM_DATABASE_URL: postgres://atlas_audit_service_platform:${DB_PASSWORD_AUDIT_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_AUDIT_PLATFORM_SERVICE:?run pnpm setup:env}
+    ports: ['127.0.0.1:4015:4015']
+
+  # Dead letters (ADR-039). Answers no issuer request, and is the only holder of its platform login.
+  custody-service:
+    <<: *service
+    build:
+      {
+        context: .,
+        dockerfile: infrastructure/docker/service.Dockerfile,
+        target: service,
+        args: { SERVICE: custody-service },
+      }
+    image: atlas-acs/custody-service:local
+    environment:
+      <<: *service-env
+      PORT: 4016
+      RABBITMQ_URL: amqp://atlas_custody_service:${RABBITMQ_PASSWORD_CUSTODY_SERVICE:?run pnpm setup:env}@rabbitmq:5672
+      DATABASE_URL: postgres://atlas_custody_service:${DB_PASSWORD_CUSTODY_SERVICE:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      PLATFORM_DATABASE_URL: postgres://atlas_custody_service_platform:${DB_PASSWORD_CUSTODY_SERVICE_PLATFORM:?run pnpm setup:env}@postgres:5432/${POSTGRES_DB:-atlas}
+      SERVICE_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET_CUSTODY_SERVICE:?run pnpm setup:env}
+    ports: ['127.0.0.1:4016:4016']
 
   portal:
     profiles: [services]

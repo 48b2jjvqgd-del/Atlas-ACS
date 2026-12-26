@@ -59,9 +59,11 @@ Decision log in lightweight ADR form.
 | 036 | Privilege ceiling, no self-change, last-administrator protection             | Proposed (revised for F-08)        |
 | 037 | Event ordering is best effort; consumers idempotent and order-independent    | Proposed (Stage 1A)                |
 | 038 | Quorum delay queues and at-least-once dead-lettering; versioned topology     | Proposed (Stage 1A)                |
-| 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design)                  |
+| 039 | F-02 dead-letter custody, replay, discard and retirement controls            | Accepted (design); slice A built   |
 | 040 | View as issuer (read-only, narrowed) and take control for platform users     | Proposed (Stage 1A)                |
 | 041 | Offboarding takes effect after a cancellable grace period                    | Proposed (Stage 1A)                |
+| 042 | F-02 tenant isolation; platform-wide scope on its own recorded login (D-9)   | Approved with conditions (F-02)    |
+| 043 | Issuer invitations do not disclose whether an account exists (D-15)          | Proposed, revised (F-02)           |
 
 ---
 
@@ -87,12 +89,12 @@ navigation. _Rationale:_ one design system and codebase; access is enforced by t
 
 ### ADR-004 Backend-enforced tenant isolation and granular permissions
 
-See [SECURITY_MODEL.md](../security/SECURITY_MODEL.md#tenant-isolation). Delivered in Stage 1A.
+See [SECURITY_MODEL.md](../security/SECURITY_MODEL.md#tenant-isolation--implemented-stage-1a). Delivered in Stage 1A.
 
 ### ADR-005 Open-source-first
 
 Prefer maintained, permissively licensed components; record every licence
-([register](../MIGRATION_STRATEGY.md#dependency-and-licence-register)).
+([register](../MIGRATION_STRATEGY.md#dependency-and-licence-review)).
 
 ### ADR-006 Docker-based local development
 
@@ -139,7 +141,7 @@ For now, one PostgreSQL instance, one schema per owning service, each with its o
 **Condition (owner's requirement).** Individual database credentials for each service, with permissions
 restricted to that service's own schema, must be implemented and tested **before any sensitive domain
 functionality is built**. This is a Stage 1A deliverable and a prerequisite for Stage 1B. Specification:
-[DATA_MODEL.md](../architecture/DATA_MODEL.md#mandatory-gate-per-service-credentials-and-restricted-permissions).
+[DATA_MODEL.md](../architecture/DATA_MODEL.md#mandatory-gate-per-service-credentials-and-restricted-permissions--implemented-in-stage-1a).
 
 ### ADR-013 Plain-SQL migrations with per-owner history — _Accepted (general approval)_
 
@@ -554,7 +556,9 @@ demoted or disabled. Refusals are audited (`access.denied`, reason `privilege-ce
    `platform.roles.manage`, under the platform ceiling above.
 3. **The last active issuer administrator is protected.** No actor, including a Platform Super
    Admin, may remove, demote or disable an issuer's last active `issuer-administrator`. "Active"
-   means the account status is `active`. A change is refused when it would leave an issuer that had
+   means the account status is `active` and the person has signed in since joining that issuer
+   (amended when F-08 was integrated with F-02, 16 December 2026; see ADR-043 "Together with the
+   last-administrator rule"). A change is refused when it would leave an issuer that had
    at least one active `issuer-administrator` with none. The rule holds in every issuer status:
    `onboarding`, `active`, `suspended`, `offboarding` (pending, ADR-041) and `offboarded`.
    Including `onboarding` is an owner decision (2026-12-12). The rule does not require any issuer,
@@ -726,10 +730,15 @@ message dies again.
 This amendment records decision D-10 of ADR-039. The owner approved that decision only; ADR-038 as a
 whole remains _Proposed_ and is not accepted by it.
 
-- **Current behaviour (unchanged until the gates pass):** as described above and in
-  [MESSAGING.md](../architecture/MESSAGING.md). Runtime services declare and bind their own topology
-  with the shared broker account; dead letters are replayed directly from the DLQ with
-  `messaging-topology replay`.
+- **Current behaviour (F-02 branch, ADR-039 slice A, 17 December 2026):** each service connects as its
+  own broker user with no configure permission, and the topology is provisioned from
+  `infrastructure/docker/rabbitmq/definitions.json` when the broker starts. Production consumers check
+  their main queue passively and fail closed if it is missing. `messaging-topology replay` is removed:
+  only custody-service replays. `status`, `retire` and `rollback` stay, run with the broker
+  administrator. On RabbitMQ 4.4.1 a passive declare needs _some_ permission on the object, not
+  configure (tested), so N9-12 does not apply to a queue the user may read; it does apply to the delay
+  and dead-letter queues, which are therefore not checked (a send to a missing one is returned,
+  `mandatory`). Deviations from the approved design are listed under ADR-039, "Slice A".
 - **Approved future design:** runtime services will no longer declare queue topology. A separate
   deploy job, using a `topology_deploy` broker user that exists only in that job, will declare and
   bind the version-2 queues, exchanges and dead-letter arguments, and runtime service users will hold
@@ -741,11 +750,24 @@ whole remains _Proposed_ and is not accepted by it.
   risk R-04). Direct DLQ replay will be replaced by custody replay (ADR-039). None of this is
   implemented; acceptance gates AM-16, AM-17, AM-19 and AM-20 are open.
 
-**RabbitMQ version.** The broker facts in this ADR were obtained with RabbitMQ 4.4.0 and remain the
-evidence for the current implementation, which runs `rabbitmq:4.4.0-management-alpine` (pinned by tag
-in `compose.yaml`). **4.4.0 evidence does not satisfy F-02 gate AM-17.** AM-17 requires every broker
-verification to pass on RabbitMQ 4.4.1 pinned by an owner-approved immutable digest. No 4.4.1 digest
-has been approved; changing the image reference is a separately authorised configuration step.
+**RabbitMQ version.** The broker facts in this ADR were obtained with RabbitMQ 4.4.0. The owner
+approved the RabbitMQ 4.4.1 pin on 13 December 2026 (**D-12**, lifecycle blocker register), and
+`compose.yaml` references
+`rabbitmq:4.4.1-management-alpine@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a`
+(multi-platform index; the index and the linux/amd64 and linux/arm64/v8 manifests verified; see
+[F02_S0_RABBITMQ_DIGEST.md](../security/F02_S0_RABBITMQ_DIGEST.md)). Every broker test on the F-02 branch
+has run against that digest. D-12 covers the version, the digest verification, the controlled pin and
+upgrade, and the associated testing; it is **not** a production deployment approval. The upgrade test on
+a copy of the existing development volume is outstanding, and the shared development broker still runs
+4.4.0 until it is recreated. **Neither the 4.4.0 facts nor the preliminary 4.4.1 baseline satisfy F-02
+gate AM-17 by themselves**; AM-17 passes only when every required broker verification passes on the
+pinned digest.
+
+_Correction (21 December 2026)._ The F-02 branch text of 16 to 21 December said that whether this digest
+was the one approved for AM-17 was "for the owner to confirm". That was wrong: D-12 had been recorded only
+in uncommitted work in the main working tree, which the branch did not contain. The owner confirmed on
+21 December 2026 that D-12 approved exactly this digest on 13 December. The 16 December authorisation of
+4.4.1 for isolated testing of ADR-039 stands as a separate, later record.
 
 ---
 
@@ -818,13 +840,127 @@ condition 1 and need their own owner-approved decision.
 **Current behaviour.** None of the above exists yet. Dead letters stay in the broker DLQs and are
 replayed directly (ADR-038, MESSAGING.md). Issuer offboarding is a single-person operation today: one
 user holding `issuer.status.manage` requests it, with no second approver and no decision record; the
-issuer becomes `offboarding` (pending, cancellable) and issuer-service sets `offboarded` when the
+issuer becomes `offboarding` (pending, cancellable) and issuer-platform-service sets `offboarded` when the
 grace period ends (ADR-041). The two-person offboarding decision is an approved design, unimplemented until
 F02-S6 and its acceptance gates (AM-13, AM-18) pass.
 
-**Status.** Design only. Nothing in this ADR is implemented; all 22 acceptance gates are open. This
-ADR does not authorise implementation, and it does not resolve or narrow Stage 1B entry condition 1
-(ROADMAP "Stage 1B entry conditions"), which stays open with the other three.
+**Finding on tenant isolation (15 December 2026).** Dead letters have no tenant isolation today, so under
+the owner's direction this blocks the closure of F-02. The finding, and the milestone for this ADR, are in
+[F02_DEAD_LETTER_CUSTODY.md](../security/F02_DEAD_LETTER_CUSTODY.md).
+
+**Status.** Design approved. Slice A (below) is implemented on the F-02 branch under the owner's
+authorisation of 16 December 2026; slice B is not. No acceptance gate is claimed as passed until it is
+independently verified. This ADR does not resolve or narrow Stage 1B entry condition 1 (ROADMAP
+"Stage 1B entry conditions"), which stays open with the other three.
+
+#### Slice A: tenant isolation and custody (implemented 17 December 2026, commit `5961b37`)
+
+_Implemented, Tested; not Independently verified._ Authorised by the owner on 16 December 2026 ("slice A
+for dead-letter tenant isolation and custody controls").
+
+- **A1 broker users.** One broker user per service (`infrastructure/docker/rabbitmq/service-users.txt`).
+  None may configure, write to the default or dead-letter exchange, or read a dead-letter queue, except
+  custody-service, which alone reads them. Publishers set `user-id`, which the broker checks; production
+  consumers accept an event only if that sender may speak for its source, and record the real sender
+  when they set a message aside.
+- **A2 custody.** `custody-service` (port 4016, schema `ops`): `ops.dead_letter` and
+  `ops.dead_letter_replay`, forced RLS, no table privilege for either login. Functions serve one owner
+  at a time: one issuer, from that issuer's own context, or the platform, from platform-wide scope,
+  which cannot reach an issuer's rows.
+- **A3 ingest.** A dead letter is acknowledged only after its commit; duplicates are recognised;
+  failures back off. The owner is derived in the database; unverified, conflicting or unreadable
+  messages belong to nobody and cannot be replayed.
+- **A4 replay.** `POST /v1/dead-letters/replays` (`platform.dead-letters.replay`, platform-only): one
+  owner, 1 to 50 messages, a reason. The database releases them only with one matching audit event
+  each, in the same transaction and in that owner's trail. At most 3 replays (D-1); a lost outcome
+  may be retried after 10 minutes (D-4). Direct DLQ replay is removed.
+
+Tests: `tests/integration/dead-letter-custody.test.ts`, `database-tenant-isolation.test.ts`,
+`scripts/compose-secrets.test.mjs`, `packages/service-kit/src/topology.test.ts`; weakening tests in
+`tests/evidence/f02/`.
+
+**Deviations from the approved design. Each needs the owner's approval, or is closed by slice B.**
+
+1. **Function owner.** The custody functions are owned by `atlas_migrator`, like every other schema
+   object, not by a NOLOGIN `atlas_ops_definer`. Forced RLS binds them to the caller's declared context
+   instead. A compromised migration job can read custody payloads.
+2. **One person replays.** Slice A has no approval step: one holder of `platform.dead-letters.replay`
+   replays, with a reason, audited. The approved design requires two people in production, so slice A
+   is not fit for production until slice B.
+3. **Topology from broker definitions.** The broker loads the topology at start (`definitions.json`),
+   not a deploy job with a `topology_deploy` user (D-10). The broker administrator remains, for
+   operators and tests; no service is given it.
+4. **Version-1 drain.** Production consumers no longer drain version-1 queues, which their users may
+   not touch. Those must be drained (by a running main-branch release) before this one is deployed.
+   Messages in flight at the change carry no `user-id` and end in custody as unverified.
+5. **No retention yet.** Payloads and metadata are kept indefinitely; D-2 and D-3 belong to slice B.
+6. **Replay count from a header.** The count is read from `x-atlas-replays`. A sender can only lower
+   it for its own messages; the database refuses a fourth replay of a row it holds.
+7. **custody-service holds both of its logins.** It serves platform staff only and is itself the
+   dedicated process, so it has no separate platform process (unlike issuer, identity and audit).
+
+**Resolution of the deviations (22 December 2026).** The list above records slice A as first committed.
+It is kept unchanged. Present state, on branch `security/f02-tenant-isolation` (commits `03bdc37`,
+`3573568`):
+
+| #   | Present state                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Disposition                                    |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| 1   | **Restored to the design.** Migration `20261221090000_custody-replay-hardening` and `database/src/roles.ts`: the five custody `SECURITY DEFINER` functions are owned by NOLOGIN `atlas_ops_definer`, with no attributes and privileges only on `ops`. Tested (`dead-letter-custody`, `database-tenant-isolation`); mutation-checked. Residual: `atlas_migrator` is a member of the definer, so a compromised migration job can still read custody payloads, as for every schema. | Resolved                                       |
+| 2   | **Enforced in the database.** `request_dead_letter_replay` refuses with `DL403` unless `ops.allowed_approval_mode` lists `single-person`. `db:migrate` lists it only when `ATLAS_ENV` is explicitly development, test or simulation, and removes it for staging and production. Single-person replay is therefore impossible in production until slice B. Tested; mutation-checked.                                                                                              | Resolved for slice A; production needs slice B |
+| 3   | Unchanged. No service holds the broker administrator credential (`scripts/compose-secrets.test.mjs`).                                                                                                                                                                                                                                                                                                                                                                            | **Approved by the owner** (D-19, 22 December)  |
+| 4   | **Procedure and preflight.** `docs/security/F02_LEGACY_DLQ_CUTOVER.md` and `messaging-topology preflight [--require-retired]`, read-only, exit 1 while version-1 queues hold messages. No production deployment has existed, so no production queue holds version-1 messages.                                                                                                                                                                                                    | Resolved                                       |
+| 5   | Unchanged. Retention (D-2, D-3) is slice B.                                                                                                                                                                                                                                                                                                                                                                                                                                      | Deferred to slice B; production blocker        |
+| 6   | **Counted in the database.** A release counts toward D-1's limit of 3 per lineage (subscription and payload digest), including releases whose outcome is unknown. The header is no longer trusted for the limit. Tested; mutation-checked.                                                                                                                                                                                                                                       | Resolved                                       |
+| 7   | Unchanged. Its permissions are platform-only, the gateway is its only caller, and issuer users receive `403` (`dead-letter-custody` tests).                                                                                                                                                                                                                                                                                                                                      | **Approved by the owner** (D-20, 22 December)  |
+
+Reason text with control characters is now refused by both the contract and the database.
+
+**Owner decisions on slice A (22 December 2026).** Each approval is subject to the documented technical
+justification, compensating controls and residual-risk assessment, as the owner required:
+
+- **D-19, deviation 3 (topology from broker definitions).** _Justification:_ a broker that loads its topology
+  at start needs no runtime configure permission, which is what D-10 protects. No service holds the
+  administrator credential (`scripts/compose-secrets.test.mjs`). _Compensating controls, required before
+  production:_ the administrator credential is kept outside service hosts and service environments, rotated,
+  and its use logged (PR-12). _Residual risk (Medium):_ whoever holds it can read any queue and change
+  permissions. This is accepted as an operator credential, under those controls.
+- **D-20, deviation 7 (custody-service holds both of its logins).** _Justification:_ it serves platform staff
+  only, api-gateway is its only caller (`security.calls`), and issuer users receive 403. A split would separate
+  two processes that serve the same data to the same people. _Compensating controls:_ every platform-wide
+  declaration is recorded and alerted on (`atlas_platform_scope_declared_total`), and slice B puts every
+  change behind a second person. _Residual risk (Low):_ a compromise of the process reaches custody data of
+  every owner, which is the service's purpose.
+- **D-21 (slice A as the F-02 baseline).** Approved: slice A satisfies the dead-letter part of Stage 1B entry
+  condition 1. Slice B is completed as part of the same programme and is mandatory for production. F-02 is
+  not closed until the independent review confirms its requirements.
+
+Not in slice A (slice B): two-person approval, request digests (RFC 8785), WebAuthn `hwk` for approvers,
+discard, retention, the offboarding decision record and break-glass retirement.
+
+#### Slice B, increment B1 (22 December 2026; authorised by the owner on 22 December)
+
+_Implemented, Tested by the author; not Independently verified._ Design:
+[F02_SLICE_B_DESIGN.md](../security/F02_SLICE_B_DESIGN.md). Migration
+`ops/20261222090000_custody-two-person-approval`.
+
+- **Two-person approval** of replay and discard. A request is bound to the SHA-256 of the RFC 8785 text of
+  what it does, and a `CHECK` ties the text to the columns (AM-05). A decision row can exist only for the
+  request's digest, and only for a person other than the requester (foreign key and `CHECK`). Execution
+  recomputes everything and is possible once.
+- **Windows (D-11).** 24 hours to decide, then 4 hours to execute. An expired request is closed by a sweep,
+  with an audit event.
+- **Approver authentication (D-6).** `auth_time` from the verified token must be within the freshness limit.
+  Production requires `hwk`. The limit itself is open owner decision B-1, so production refuses approvals
+  until it is recorded.
+- **Discard (D-7).** The payload is purged, the metadata and digest are kept, and a discarded record has no exit.
+- **Retention (D-2, D-3).** Triggers refuse any earlier deletion, even by a superuser who does not first
+  disable them.
+- **Monitoring.** Custody metrics, ten alert rules, and routing with receivers that have no destination
+  (owner decision B-2). Alerting is not operational.
+
+Not yet (increment B2): the offboarding decision record and break-glass retirement (AM-18), the crash matrix
+(AM-07), the 1,000-iteration race (AM-06) and the `pg_rewrite` catalogue test (AM-15). No gate is claimed as
+passed: each needs independent review, and several need the ninth-pass definitions in the repository (B-4).
 
 ### ADR-040 View as issuer (read-only, narrowed) and take control for platform users — _Proposed_
 
@@ -873,14 +1009,19 @@ gateway), not yet reviewed or accepted by the owner.
 `offboarding` (pending) for a grace period, `OFFBOARDING_GRACE_PERIOD_MS` (default 7 days). During it
 the issuer is treated as suspended, and a holder of `issuer.status.manage` can cancel, which restores
 exactly the status it had before (`onboarding`, `active` or `suspended`). When the grace period ends,
-issuer-service completes the offboarding: the issuer becomes `offboarded`, which stays terminal and
+issuer-platform-service completes the offboarding: the issuer becomes `offboarded`, which stays terminal and
 irreversible. `offboarded` can no longer be requested directly.
 
 - **Database.** `issuer.tenant` gains `offboard_at` and `status_before_offboarding`; a constraint
   keeps them set exactly while the status is `offboarding`.
-- **Completion.** issuer-service checks every `OFFBOARDING_CHECK_INTERVAL_MS` (default 1 minute) and
+- **Completion.** issuer-platform-service (ADR-042) checks every `OFFBOARDING_CHECK_INTERVAL_MS` (default 1 minute) and
   completes due offboardings with row locks (`SKIP LOCKED`), so several instances never complete one
-  twice.
+  twice. _Narrowed for F-02 (ADR-042):_ only the scan for due issuer ids is cross-tenant. Each
+  completion and its audit event run in one transaction in that issuer's own tenant scope; the state
+  is checked again under the lock, so a retry or a cancellation that wins the race does nothing; and
+  one issuer's failure does not affect the others. Offboarding changes the issuer only. It removes no
+  user or membership, so a person who also belongs to another issuer keeps that access
+  (`offboarding-isolation.test.ts`).
 - **Audit.** `issuer.offboarding-requested` (with `effectiveAt`), `issuer.offboarding-cancelled` (by
   the user, with their reason) and `issuer.offboarded` (actor `system` / `issuer-service`, reason
   "Offboarding grace period ended").
@@ -898,3 +1039,189 @@ retirement waiting period (D-9) counts from completion, not from the request.
 **Status.** Proposed: implemented and covered by a system test (request, refusal of a direct
 `offboarded`, refusal of the wrong cancel target, cancel) and a manual check of completion; not yet
 reviewed or accepted by the owner.
+
+## F-02 tenant-isolation decisions
+
+"D-9" and "D-15" below are the identifiers in the
+[lifecycle blocker register](../security/LIFECYCLE_BLOCKER_REGISTER.md). ADR-039 has its own, unrelated
+D-9 (the cooling-off period).
+
+### ADR-042 F-02 tenant isolation; platform-wide scope on its own recorded login — _Approved with conditions_
+
+**Status (15 December 2026; updated 17 December).** The owner approved the approach (D-9) on condition
+that a compromised ordinary issuer-service process cannot obtain or use the platform login, and on
+16 December extended this to identity- and audit-service. _Implemented, Tested:_ the condition for all
+three, by process splits (commit `5f1b37e`): `issuer-platform-service`, `identity-platform-service` and
+`audit-platform-service` are the only holders of the platform logins. _Outstanding:_ independent
+verification.
+
+**Decision.**
+
+- **Tables.** Both outboxes, the user directory and the platform-only identity tables get row-level
+  security on the ADR-034 context. A tenant context can append outbox rows for its own tenants and
+  cannot read any. Users are visible through a membership in a declared tenant. One SECURITY DEFINER
+  lookup, `identity.user_directory_lookup`, returns the id for one exact email.
+- **Platform-wide scope is a separate capability.** `begin_tenant_context` accepts only a tenant list.
+  Platform-wide scope is declared with `begin_platform_context(reason, correlation id, actor,
+tenant)`, which only a service's _platform login_ (`atlas_<service>_platform`) may execute. Only
+  issuer-, identity- and audit-service have one, with its own password (`PLATFORM_DATABASE_URL`).
+- **Separate process for issuer-service.** The platform login belongs to `issuer-platform-service`,
+  which relays the issuer outbox, completes due offboardings and answers the platform-wide issuer list.
+  `issuer-service` handles every issuer request with its ordinary login and refuses to start if it is
+  given the platform one.
+- **Reasons.** The reason must be in the schema's `platform_access_reason` table, which only a
+  migration changes, and in the privileged-access register (SECURITY_MODEL).
+- **Record.** Each committed declaration is recorded in `platform_access_log`: login, transaction,
+  reason, correlation id, actor, tenant and time. Routine reasons are counted per hour, login,
+  connection and reason, because the relay alone declares scope several times a second. Every
+  declaration, committed or not, is also written to the server log.
+- **Binding.** As ADR-034: the context belongs to one backend and one transaction, can be set once, and
+  is not visible to a later transaction on a pooled connection.
+- **Foundation.** Every service schema, including those with no tables yet, has the same context
+  functions, so that a new table can have RLS in its first migration
+  ([guide](../security/TENANT_ISOLATION_GUIDE.md)).
+
+**Why.** Every service login could declare `all` before this, so one injected statement that started
+its own transaction, or one route using the wrong helper, reached every issuer. A login is the one
+property of a connection that the database can check and application code cannot forge.
+
+**Alternatives considered.**
+
+| Alternative                                                   | Why not                                                                                                        |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Keep `all` on the ordinary login and only log it              | Records misuse but prevents none                                                                               |
+| One login with `SET ROLE` to a privileged role                | Anyone able to run SQL on the connection can run `SET ROLE`                                                    |
+| A secret or token passed to the context function              | The service holds it in the same process; the database must also store or verify it, and it can leak into logs |
+| `BYPASSRLS` role for background work                          | Removes the policies altogether; nothing is declared or recorded                                               |
+| Keep both logins in issuer-service                            | Fails the owner's condition: whoever controls the process reads both passwords from its memory                 |
+| Outbox without RLS, with prompt purging or minimised payloads | Unpublished rows would still be exposed; the ROADMAP rules out purging alone                                   |
+
+**Verification of the owner's condition.** At commit `8a1a997` issuer-service held both passwords in one
+process, so the condition was not met. It is now met for issuer-service:
+
+| Route to the platform login from issuer-service | What stops it                                                                                                                                       |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Read it from the process, its configuration     | The container is not given it; the process exits at start if it is (`config.ts`, `compose-secrets.test.mjs`)                                        |
+| Read or reset it in the database                | No access to password hashes, role changes, `SET ROLE`, server files or extensions (`database-tenant-isolation.test.ts`)                            |
+| Declare platform-wide scope on its own login    | Not executable by that login, in any schema                                                                                                         |
+| Ask the privileged process                      | The identity provider refuses issuer-service a token for it, and its one route accepts only the gateway with a user token that holds the permission |
+| Use the denial function                         | `issuer.append_platform_denial` adds one access-denied event without an issuer, returns nothing, is logged, and refuses every other event           |
+
+issuer-service also no longer receives a broker or cache credential.
+
+**Residual risk.**
+
+- **A fully compromised `issuer-platform-service`** can declare platform-wide scope for any reason
+  catalogued in the `issuer` schema, and so read and change every issuer, its configuration and its
+  outbox. It cannot reach another service's schema, rewrite the access log or change the audit trail. Its
+  broker user may publish events, which consumers accept only in issuer-service's name (ADR-039,
+  slice A). Its exposure is small: one read-only route, one caller, no request body. Each use is
+  recorded, but nothing alerts on the record.
+- **identity-platform-service resolves every principal.** Every service that checks a user calls it,
+  so it is on the path of every request: a single point of failure. A compromise of it gives
+  platform-wide access to the identity schema and the identity provider's administration role.
+  identity-service no longer caches principals, so a change of roles applies at once, at the cost of
+  one call per request. audit-service can no longer write the trail; its refusals go through
+  `audit.outbox`.
+- **The broker.** Each process has its own broker user (ADR-039, slice A). A compromised producer can
+  still publish events in its own name, and a compromised audit-platform-service can vouch for any
+  sender of the messages it sets aside.
+- **A compromised ordinary process can still declare any issuer's id** and reach that issuer's rows in
+  its own schema. It must know the id. Closing this needs a context the service cannot mint (ADR-034).
+- **A user token captured by issuer-service** can be replayed against the routes that accept it only from
+  a caller the route allows; issuer-service is not such a caller for any platform-wide route.
+- **Where secrets meet.** The one-off migration job holds every database password, and a developer's
+  `.env` holds every secret. Neither is a runtime request handler; production needs separate secret
+  access per workload.
+- The access log is protected from the services, not from the migrator or a superuser.
+
+**Costs.** Three more logins, one more process to run, and migrations that must be deployed and rolled
+back with the application (MIGRATION_STRATEGY).
+
+### ADR-043 Issuer invitations do not disclose whether an account exists — _Approved (22 December 2026)_
+
+**Owner approval (22 December 2026, decision C2).** The owner approved this ADR as revised, on condition that
+the correction of 22 December below is supported by the facts and does not change the agreed architecture.
+It is supported by `infrastructure/docker/rabbitmq/service-users.txt`, which gives each service a broker
+user that can read only its own queues, and it changes nothing in the decision. The residual risk of shared-member
+inference is accepted for development only. Before production, account status becomes a platform-only
+operation (`PRODUCTION_READINESS.md`). The status text below is kept as the record of 15 December.
+
+**Status (15 December 2026).** The owner rejected the first version, which relied on a minimum response
+time of 1.5 s. This revision replaces it with an asynchronous workflow. _Implemented, Tested. Outstanding:
+independent verification and owner approval of the revision._
+
+**Decision.** An invitation is accepted at once and carried out later. The request does not look the
+account up, so there is no difference to hide.
+
+- **API.** `POST /v1/tenants/:id/users` answers `202` with `{ status: "accepted", email, roles }`, exactly
+  what the issuer sent. It returns no id. Errors depend only on the request and on the issuer itself:
+  unknown role, offboarded issuer, no permission, inviting oneself.
+- **What the issuer sees.** Until the person signs in, the user list shows the invitation: the email, the
+  status `invited`, the roles, the time of the invitation and the invitation's own id. Roles can be
+  changed and the invitation withdrawn by that id. Once they sign in, the list shows the member.
+- **Processing.** The request stores the desired state in `identity.user_invitation` (row-level security,
+  one row per issuer and email). A worker in identity-service finds or creates the account, adds the
+  membership and sends the set-up email to new accounts. A disabled account gets the membership and
+  stays disabled.
+- **Retries.** A failed attempt is retried after 2, 4, 8 seconds and so on, up to 15 minutes, without
+  end. Nothing is dropped except when the issuer itself has been offboarded.
+- **Idempotency.** A row is leased for 60 seconds while it is processed, and no lock is held during calls
+  to the identity provider. Every request raises the row's revision; a worker with an older revision
+  writes nothing. Accounts are found or created by email, and memberships are sets of roles. A crash at
+  any point leads to a repeat with the same result. The set-up email can be sent twice.
+- **Audit.** The issuer's audit trail records the invitation when it is made. Completion is not recorded
+  there, because its time would tell a new account from an existing one.
+- **Diagnostics.** Failures stay internal: attempts and an error code on the row, and log entries with ids
+  but no email, at error level from the fifth attempt. The issuer is told nothing, because only a new
+  account can fail at the identity provider.
+
+**Together with the last-administrator rule (ADR-036, F-08; 16 December 2026, _proposed_).** As first
+written, F-08 counted every `active` account and exempted only `invited` ones. That would have revealed
+account existence in two ways: withdrawing an administrator invitation succeeded for a new account and was
+refused for an existing one, and demoting the only real administrator succeeded if the invited person
+already had an account. An administrator now counts, for the exemption and for the count, only once the
+issuer sees them as active: `last_sign_in_at >= member_since`. Service and database use the same condition.
+It does not rely on the invitation row, which is already deleted when the database checks at commit. Two
+alternatives were rejected: testing for an open invitation (the row is gone by then), and leaving
+invitations out of the rule (the count would still tell). `last_sign_in_at` can no longer move backwards.
+The F-08 ceiling also covers inviting, changing and withdrawing an invitation; it depends only on the roles
+asked for or shown to the issuer. Consequence: an invited administrator does not protect an issuer until
+they sign in, which is stricter than before.
+
+**Why this fits the architecture.** It repeats the pattern of the transactional outbox (ADR-028) and the
+offboarding job (ADR-041): state in PostgreSQL, a scan for due ids, then one transaction per issuer in that
+issuer's scope. The broker is not used: events are visible to every service that holds the shared broker
+credential, and would carry email addresses.
+
+_Correction (22 December 2026)._ The sentence above described the broker before F-02 slice A. Since
+slice A (ADR-039, `infrastructure/docker/rabbitmq/service-users.txt`) every service has its own broker
+user, and each user can read only the queues listed for it. No service holds a shared credential. The
+decision not to use the broker still holds, for three reasons that remain true. First, an invitation
+message that failed would be dead-lettered, so email addresses would reach the custody queue and the
+operators who handle it. Second, the broker administrator credential, kept for operators and tests
+(ADR-039 slice A deviation 3), can read every queue. Third, the state row in PostgreSQL is needed in
+any case. The "A message on RabbitMQ" row in the table below should be read the same way. This correction
+does not approve the ADR. Approval remains with the owner (`docs/security/F02_OWNER_APPROVAL.md`).
+
+**Alternatives considered.**
+
+| Alternative                                  | Why not                                                                                           |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Minimum response time (the first version)    | Rejected by the owner. It fails when the identity provider is slower than the minimum             |
+| A message on RabbitMQ                        | Puts email addresses on a broker that every service can read, and needs the same state row anyway |
+| The invitee accepts before membership exists | Strongest, but a new flow and user interface; a candidate for a later stage                       |
+| Separate accounts per issuer                 | Changes the identity model and ends single sign-on for shared users                               |
+
+**Residual risk.**
+
+- An issuer administrator can infer that a _signed-in member of their own issuer_ also belongs elsewhere,
+  because disabling a shared account is refused (`403`). Closing this makes account status a platform-only
+  operation, an owner decision.
+- When somebody signs in, the issuer sees it. A person who already had an account may be quicker to do so.
+- The same statements run for every email. Differences of the order of normal database jitter are not
+  excluded, for example when a worker holds the same row for an instant.
+- An issuer whose invitation keeps failing sees only `invited`. Support has to look in the service log.
+- If an invitation is withdrawn while the provider is creating the account, the account can remain there
+  without any membership or access in ATLAS.
+- The inviter's permission is checked when the invitation is made, not again when it is processed.

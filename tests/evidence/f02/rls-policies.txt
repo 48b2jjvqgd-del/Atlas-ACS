@@ -1,0 +1,162 @@
+== Tables: row-level security enabled / forced, owner
+table | rls | forced | owner
+acs.pgmigrations | f | f | atlas_migrator
+acs.platform_access_log | f | f | atlas_migrator
+acs.platform_access_reason | f | f | atlas_migrator
+acs.tenant_context | f | f | atlas_migrator
+audit.audit_record | t | f | atlas_migrator
+audit.pgmigrations | f | f | atlas_migrator
+audit.platform_access_log | f | f | atlas_migrator
+audit.platform_access_reason | f | f | atlas_migrator
+audit.tenant_context | f | f | atlas_migrator
+cardholder.pgmigrations | f | f | atlas_migrator
+cardholder.platform_access_log | f | f | atlas_migrator
+cardholder.platform_access_reason | f | f | atlas_migrator
+cardholder.tenant_context | f | f | atlas_migrator
+challenge.pgmigrations | f | f | atlas_migrator
+challenge.platform_access_log | f | f | atlas_migrator
+challenge.platform_access_reason | f | f | atlas_migrator
+challenge.tenant_context | f | f | atlas_migrator
+compliance.pgmigrations | f | f | atlas_migrator
+compliance.platform_access_log | f | f | atlas_migrator
+compliance.platform_access_reason | f | f | atlas_migrator
+compliance.tenant_context | f | f | atlas_migrator
+fraud.pgmigrations | f | f | atlas_migrator
+fraud.platform_access_log | f | f | atlas_migrator
+fraud.platform_access_reason | f | f | atlas_migrator
+fraud.tenant_context | f | f | atlas_migrator
+identity.idp_event_cursor | t | f | atlas_migrator
+identity.outbox | t | f | atlas_migrator
+identity.permission | f | f | atlas_migrator
+identity.pgmigrations | f | f | atlas_migrator
+identity.platform_access_log | f | f | atlas_migrator
+identity.platform_access_reason | f | f | atlas_migrator
+identity.platform_role_assignment | t | f | atlas_migrator
+identity.role | t | f | atlas_migrator
+identity.tenant_context | f | f | atlas_migrator
+identity.tenant_role_assignment | t | f | atlas_migrator
+identity.user_account | t | f | atlas_migrator
+identity.user_invitation | t | f | atlas_migrator
+issuer.outbox | t | f | atlas_migrator
+issuer.pgmigrations | f | f | atlas_migrator
+issuer.platform_access_log | f | f | atlas_migrator
+issuer.platform_access_reason | f | f | atlas_migrator
+issuer.tenant | t | f | atlas_migrator
+issuer.tenant_configuration | t | f | atlas_migrator
+issuer.tenant_context | f | f | atlas_migrator
+reporting.pgmigrations | f | f | atlas_migrator
+reporting.platform_access_log | f | f | atlas_migrator
+reporting.platform_access_reason | f | f | atlas_migrator
+reporting.tenant_context | f | f | atlas_migrator
+
+== Policies
+table | policyname | cmd | roles | using | with_check
+audit.audit_record | audit_record_append | INSERT | public | - | ( SELECT audit.tenant_context_all() AS tenant_context_all)
+audit.audit_record | audit_record_isolation | SELECT | public | (( SELECT audit.tenant_context_all() AS tenant_context_all) OR (tenant_id = ANY (( SELECT audit.tenant_context_ids() AS tenant_context_ids)::uuid[]))) | -
+identity.idp_event_cursor | idp_event_cursor_platform_only | ALL | public | ( SELECT identity.tenant_context_all() AS tenant_context_all) | ( SELECT identity.tenant_context_all() AS tenant_context_all)
+identity.outbox | outbox_append | INSERT | public | - | (( SELECT identity.tenant_context_all() AS tenant_context_all) OR ((tenant_id IS NOT NULL) AND (tenant_id = ANY (( SELECT identity.tenant_context_ids() AS tenant_context_ids)::uuid[]))))
+identity.outbox | outbox_platform_delete | DELETE | public | ( SELECT identity.tenant_context_all() AS tenant_context_all) | -
+identity.outbox | outbox_platform_read | SELECT | public | ( SELECT identity.tenant_context_all() AS tenant_context_all) | -
+identity.outbox | outbox_platform_update | UPDATE | public | ( SELECT identity.tenant_context_all() AS tenant_context_all) | ( SELECT identity.tenant_context_all() AS tenant_context_all)
+identity.platform_role_assignment | platform_role_assignment_platform_only | ALL | public | ( SELECT identity.tenant_context_all() AS tenant_context_all) | ( SELECT identity.tenant_context_all() AS tenant_context_all)
+identity.role | role_custom_delete | DELETE | public | (NOT is_system) | -
+identity.role | role_custom_insert | INSERT | public | - | (NOT is_system)
+identity.role | role_custom_update | UPDATE | public | (NOT is_system) | (NOT is_system)
+identity.role | role_read | SELECT | public | true | -
+identity.tenant_role_assignment | tenant_role_assignment_isolation | ALL | public | (( SELECT identity.tenant_context_all() AS tenant_context_all) OR (tenant_id = ANY (( SELECT identity.tenant_context_ids() AS tenant_context_ids)::uuid[]))) | (( SELECT identity.tenant_context_all() AS tenant_context_all) OR (tenant_id = ANY (( SELECT identity.tenant_context_ids() AS tenant_context_ids)::uuid[])))
+identity.user_account | user_account_create | INSERT | public | - | (( SELECT identity.tenant_context_all() AS tenant_context_all) OR (cardinality(( SELECT identity.tenant_context_ids() AS tenant_context_ids)) > 0))
+identity.user_account | user_account_platform_delete | DELETE | public | ( SELECT identity.tenant_context_all() AS tenant_context_all) | -
+identity.user_account | user_account_platform_update | UPDATE | public | ( SELECT identity.tenant_context_all() AS tenant_context_all) | ( SELECT identity.tenant_context_all() AS tenant_context_all)
+identity.user_account | user_account_read | SELECT | public | (( SELECT identity.tenant_context_all() AS tenant_context_all) OR (EXISTS ( SELECT 1 FROM identity.tenant_role_assignment a WHERE ((a.user_id = user_account.id) AND (a.tenant_id = ANY (( SELECT identity.tenant_context_ids() AS tenant_context_ids)::uuid[])))))) | -
+identity.user_invitation | user_invitation_isolation | ALL | public | (( SELECT identity.tenant_context_all() AS tenant_context_all) OR (tenant_id = ANY (( SELECT identity.tenant_context_ids() AS tenant_context_ids)::uuid[]))) | (( SELECT identity.tenant_context_all() AS tenant_context_all) OR (tenant_id = ANY (( SELECT identity.tenant_context_ids() AS tenant_context_ids)::uuid[])))
+issuer.outbox | outbox_append | INSERT | public | - | (( SELECT issuer.tenant_context_all() AS tenant_context_all) OR ((tenant_id IS NOT NULL) AND (tenant_id = ANY (( SELECT issuer.tenant_context_ids() AS tenant_context_ids)::uuid[]))))
+issuer.outbox | outbox_platform_delete | DELETE | public | ( SELECT issuer.tenant_context_all() AS tenant_context_all) | -
+issuer.outbox | outbox_platform_read | SELECT | public | ( SELECT issuer.tenant_context_all() AS tenant_context_all) | -
+issuer.outbox | outbox_platform_update | UPDATE | public | ( SELECT issuer.tenant_context_all() AS tenant_context_all) | ( SELECT issuer.tenant_context_all() AS tenant_context_all)
+issuer.tenant | tenant_isolation | ALL | public | (( SELECT issuer.tenant_context_all() AS tenant_context_all) OR (id = ANY (( SELECT issuer.tenant_context_ids() AS tenant_context_ids)::uuid[]))) | (( SELECT issuer.tenant_context_all() AS tenant_context_all) OR (id = ANY (( SELECT issuer.tenant_context_ids() AS tenant_context_ids)::uuid[])))
+issuer.tenant_configuration | tenant_configuration_isolation | ALL | public | (( SELECT issuer.tenant_context_all() AS tenant_context_all) OR (tenant_id = ANY (( SELECT issuer.tenant_context_ids() AS tenant_context_ids)::uuid[]))) | (( SELECT issuer.tenant_context_all() AS tenant_context_all) OR (tenant_id = ANY (( SELECT issuer.tenant_context_ids() AS tenant_context_ids)::uuid[])))
+
+== Table privileges of service and platform logins
+table | grantee | privileges
+audit.audit_record | atlas_audit_service | INSERT,SELECT
+audit.audit_record | atlas_audit_service_platform | INSERT,SELECT
+identity.idp_event_cursor | atlas_identity_service | DELETE,INSERT,SELECT,UPDATE
+identity.idp_event_cursor | atlas_identity_service_platform | DELETE,INSERT,SELECT,UPDATE
+identity.outbox | atlas_identity_service | DELETE,INSERT,SELECT,UPDATE
+identity.outbox | atlas_identity_service_platform | DELETE,INSERT,SELECT,UPDATE
+identity.permission | atlas_identity_service | SELECT
+identity.permission | atlas_identity_service_platform | SELECT
+identity.platform_role_assignment | atlas_identity_service | DELETE,INSERT,SELECT,UPDATE
+identity.platform_role_assignment | atlas_identity_service_platform | DELETE,INSERT,SELECT,UPDATE
+identity.role | atlas_identity_service | DELETE,INSERT,SELECT,UPDATE
+identity.role | atlas_identity_service_platform | DELETE,INSERT,SELECT,UPDATE
+identity.tenant_role_assignment | atlas_identity_service | DELETE,INSERT,SELECT,UPDATE
+identity.tenant_role_assignment | atlas_identity_service_platform | DELETE,INSERT,SELECT,UPDATE
+identity.user_account | atlas_identity_service | DELETE,INSERT,SELECT,UPDATE
+identity.user_account | atlas_identity_service_platform | DELETE,INSERT,SELECT,UPDATE
+identity.user_invitation | atlas_identity_service | DELETE,INSERT,SELECT,UPDATE
+identity.user_invitation | atlas_identity_service_platform | DELETE,INSERT,SELECT,UPDATE
+issuer.outbox | atlas_issuer_service | DELETE,INSERT,SELECT,UPDATE
+issuer.outbox | atlas_issuer_service_platform | DELETE,INSERT,SELECT,UPDATE
+issuer.tenant | atlas_issuer_service | DELETE,INSERT,SELECT,UPDATE
+issuer.tenant | atlas_issuer_service_platform | DELETE,INSERT,SELECT,UPDATE
+issuer.tenant_configuration | atlas_issuer_service | DELETE,INSERT,SELECT,UPDATE
+issuer.tenant_configuration | atlas_issuer_service_platform | DELETE,INSERT,SELECT,UPDATE
+
+== SECURITY DEFINER functions and who may execute them
+function | owner | config | acl
+acs.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator
+acs.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_acs_core=X/atlas_migrator
+acs.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_acs_core=X/atlas_migrator
+acs.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_acs_core=X/atlas_migrator
+audit.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_audit_service_platform=X/atlas_migrator
+audit.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_audit_service=X/atlas_migrator,atlas_audit_service_platform=X/atlas_migrator
+audit.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_audit_service=X/atlas_migrator,atlas_audit_service_platform=X/atlas_migrator
+audit.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_audit_service=X/atlas_migrator,atlas_audit_service_platform=X/atlas_migrator
+cardholder.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator
+cardholder.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_cardholder_service=X/atlas_migrator
+cardholder.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_cardholder_service=X/atlas_migrator
+cardholder.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_cardholder_service=X/atlas_migrator
+challenge.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator
+challenge.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_challenge_engine=X/atlas_migrator
+challenge.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_challenge_engine=X/atlas_migrator
+challenge.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_challenge_engine=X/atlas_migrator
+compliance.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator
+compliance.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_compliance_engine=X/atlas_migrator
+compliance.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_compliance_engine=X/atlas_migrator
+compliance.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_compliance_engine=X/atlas_migrator
+fraud.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator
+fraud.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_fraud_engine=X/atlas_migrator
+fraud.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_fraud_engine=X/atlas_migrator
+fraud.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_fraud_engine=X/atlas_migrator
+identity.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_identity_service_platform=X/atlas_migrator
+identity.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_identity_service=X/atlas_migrator,atlas_identity_service_platform=X/atlas_migrator
+identity.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_identity_service=X/atlas_migrator,atlas_identity_service_platform=X/atlas_migrator
+identity.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_identity_service=X/atlas_migrator,atlas_identity_service_platform=X/atlas_migrator
+identity.user_directory_lookup | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_identity_service=X/atlas_migrator,atlas_identity_service_platform=X/atlas_migrator
+issuer.append_platform_denial | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_issuer_service=X/atlas_migrator,atlas_issuer_service_platform=X/atlas_migrator
+issuer.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_issuer_service_platform=X/atlas_migrator
+issuer.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_issuer_service=X/atlas_migrator,atlas_issuer_service_platform=X/atlas_migrator
+issuer.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_issuer_service=X/atlas_migrator,atlas_issuer_service_platform=X/atlas_migrator
+issuer.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_issuer_service=X/atlas_migrator,atlas_issuer_service_platform=X/atlas_migrator
+reporting.begin_platform_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator
+reporting.begin_tenant_context | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_reporting_service=X/atlas_migrator
+reporting.tenant_context_all | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_reporting_service=X/atlas_migrator
+reporting.tenant_context_ids | atlas_migrator | search_path=pg_catalog, pg_temp | atlas_migrator=X/atlas_migrator,atlas_reporting_service=X/atlas_migrator
+
+== Login attributes
+rolname | rolsuper | rolbypassrls | rolcreaterole | rolcreatedb | rolinherit
+atlas | t | t | t | t | t
+atlas_acs_core | f | f | f | f | t
+atlas_audit_service | f | f | f | f | t
+atlas_audit_service_platform | f | f | f | f | t
+atlas_cardholder_service | f | f | f | f | t
+atlas_challenge_engine | f | f | f | f | t
+atlas_compliance_engine | f | f | f | f | t
+atlas_fraud_engine | f | f | f | f | t
+atlas_identity_service | f | f | f | f | t
+atlas_identity_service_platform | f | f | f | f | t
+atlas_issuer_service | f | f | f | f | t
+atlas_issuer_service_platform | f | f | f | f | t
+atlas_migrator | f | f | f | f | t
+atlas_reporting_service | f | f | f | f | t

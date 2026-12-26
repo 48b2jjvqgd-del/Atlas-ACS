@@ -1,10 +1,50 @@
 {
-  "vhosts": [{ "name": "/" }],
+  "vhosts": [
+    {
+      "name": "/"
+    }
+  ],
   "exchanges": [
+    {
+      "name": "atlas.events",
+      "vhost": "/",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "atlas.events.dlx",
+      "vhost": "/",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
     {
       "name": "atlas.events.unrouted",
       "vhost": "/",
       "type": "fanout",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "audit-service.activity-recorded.transfer",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "audit-service.activity-recorded.replay",
+      "vhost": "/",
+      "type": "direct",
       "durable": true,
       "auto_delete": false,
       "internal": false,
@@ -17,7 +57,89 @@
       "vhost": "/",
       "durable": true,
       "auto_delete": false,
-      "arguments": { "x-queue-type": "quorum" }
+      "arguments": {
+        "x-queue-type": "quorum"
+      }
+    },
+    {
+      "name": "audit-service.activity-recorded.v2.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-delivery-limit": -1
+      }
+    },
+    {
+      "name": "audit-service.activity-recorded.v2",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish",
+        "x-dead-letter-exchange": "atlas.events.dlx",
+        "x-dead-letter-routing-key": "audit-service.activity-recorded.v2",
+        "x-delivery-limit": 20
+      }
+    },
+    {
+      "name": "audit-service.activity-recorded.v2.retry.1",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish",
+        "x-message-ttl": 1000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "audit-service.activity-recorded.v2"
+      }
+    },
+    {
+      "name": "audit-service.activity-recorded.v2.retry.2",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish",
+        "x-message-ttl": 5000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "audit-service.activity-recorded.v2"
+      }
+    },
+    {
+      "name": "audit-service.activity-recorded.v2.retry.3",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish",
+        "x-message-ttl": 30000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "audit-service.activity-recorded.v2"
+      }
+    },
+    {
+      "name": "audit-service.activity-recorded.v2.retry.4",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-dead-letter-strategy": "at-least-once",
+        "x-overflow": "reject-publish",
+        "x-message-ttl": 120000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "audit-service.activity-recorded.v2"
+      }
     }
   ],
   "bindings": [
@@ -28,6 +150,70 @@
       "destination_type": "queue",
       "routing_key": "",
       "arguments": {}
+    },
+    {
+      "source": "atlas.events.dlx",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2.dlq",
+      "destination_type": "queue",
+      "routing_key": "audit-service.activity-recorded.v2",
+      "arguments": {}
+    },
+    {
+      "source": "atlas.events",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2",
+      "destination_type": "queue",
+      "routing_key": "atlas.platform.activity-recorded.v1",
+      "arguments": {}
+    },
+    {
+      "source": "audit-service.activity-recorded.transfer",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2.retry.1",
+      "destination_type": "queue",
+      "routing_key": "audit-service.activity-recorded.v2.retry.1",
+      "arguments": {}
+    },
+    {
+      "source": "audit-service.activity-recorded.transfer",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2.retry.2",
+      "destination_type": "queue",
+      "routing_key": "audit-service.activity-recorded.v2.retry.2",
+      "arguments": {}
+    },
+    {
+      "source": "audit-service.activity-recorded.transfer",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2.retry.3",
+      "destination_type": "queue",
+      "routing_key": "audit-service.activity-recorded.v2.retry.3",
+      "arguments": {}
+    },
+    {
+      "source": "audit-service.activity-recorded.transfer",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2.retry.4",
+      "destination_type": "queue",
+      "routing_key": "audit-service.activity-recorded.v2.retry.4",
+      "arguments": {}
+    },
+    {
+      "source": "audit-service.activity-recorded.transfer",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2.dlq",
+      "destination_type": "queue",
+      "routing_key": "audit-service.activity-recorded.v2.dlq",
+      "arguments": {}
+    },
+    {
+      "source": "audit-service.activity-recorded.replay",
+      "vhost": "/",
+      "destination": "audit-service.activity-recorded.v2",
+      "destination_type": "queue",
+      "routing_key": "audit-service.activity-recorded.v2",
+      "arguments": {}
     }
   ],
   "policies": [
@@ -37,7 +223,9 @@
       "pattern": "^atlas\\.events$",
       "apply-to": "exchanges",
       "priority": 0,
-      "definition": { "alternate-exchange": "atlas.events.unrouted" }
+      "definition": {
+        "alternate-exchange": "atlas.events.unrouted"
+      }
     }
   ]
 }

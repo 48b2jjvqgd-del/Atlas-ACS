@@ -3,7 +3,13 @@ import type { Logger, ServiceMetrics } from '@atlas/observability';
 import { injectTraceContext } from '@atlas/observability';
 import pg from 'pg';
 import type { EventPublisher } from '../messaging.js';
-import type { Queryable } from './scope.js';
+import { randomUUID } from 'node:crypto';
+import {
+  contextSchemaOf,
+  declarePlatformContext,
+  platformPoolFor,
+  type Queryable,
+} from './scope.js';
 
 /**
  * Transactional outbox (Stage 1A).
@@ -30,6 +36,15 @@ import type { Queryable } from './scope.js';
  *
  * The trace context active at enqueue time is stored with the row, so the published event
  * continues the trace of the request that caused it.
+ *
+ * Tenant isolation (F-02): the outbox tables have row-level security. `enqueueEvent` runs inside
+ * the caller's scoped transaction, and a tenant context may append rows of its own tenants only.
+ * Everything the relay does — claiming, marking, setting aside, the retention clean-up and the
+ * `pending()`/`setAside()` counts — reads and writes rows of every tenant and of the platform, so
+ * each of those transactions runs on the service's platform login and declares platform-wide scope
+ * for the catalogued reason `outbox.relay` (D-9, ADR-042; path P1 in the privileged-access register
+ * of docs/security/SECURITY_MODEL.md). Without the declaration every query would see no rows: the
+ * relay would stall and `pending()` report 0. Without the platform login the relay fails loudly.
  */
 export async function enqueueEvent(
   client: Queryable,
@@ -45,6 +60,18 @@ export async function enqueueEvent(
       JSON.stringify(envelope),
       injectTraceContext().traceparent ?? null,
     ],
+  );
+}
+
+/**
+ * Appends an access-denied event that belongs to no tenant, from a process that holds no platform
+ * login (D-9, path P2), through <schema>.append_platform_denial(). The function refuses any other
+ * event, so it gives the ordinary login no general way to write platform rows and none to read.
+ */
+export async function appendPlatformDenial(pool: pg.Pool, envelope: EventEnvelope): Promise<void> {
+  await pool.query(
+    `SELECT ${pg.escapeIdentifier(contextSchemaOf(pool))}.append_platform_denial($1, $2::jsonb, $3)`,
+    [envelope.id, JSON.stringify(envelope), injectTraceContext().traceparent ?? null],
   );
 }
 
@@ -74,10 +101,12 @@ export class OutboxRelay {
   #running: Promise<void> | undefined;
   #stopped = false;
   #lastCleanup = 0;
+  readonly #schema: string;
   readonly #table: string;
 
   constructor(private readonly options: OutboxRelayOptions) {
-    this.#table = `${pg.escapeIdentifier(options.schema)}.outbox`;
+    this.#schema = pg.escapeIdentifier(options.schema);
+    this.#table = `${this.#schema}.outbox`;
   }
 
   start(): void {
@@ -138,7 +167,7 @@ export class OutboxRelay {
    * counted by `pending()`/`setAside()` — the outbox is its own dead-letter store.
    */
   private async relayBatch(): Promise<number> {
-    const client = await this.options.pool.connect();
+    const client = await platformPoolFor(this.options.pool).connect();
     // A connection lost while checked out (database restart, failover, terminated backend) emits
     // 'error' on the client; unhandled, that would crash the process. The pending query fails
     // anyway, the batch rolls back, and its rows are relayed again by the next cycle.
@@ -152,6 +181,7 @@ export class OutboxRelay {
     let published = 0;
     try {
       await client.query('BEGIN');
+      await this.declarePlatformScope(client);
       // SKIP LOCKED lets several instances relay concurrently without double-processing a row.
       const rows = await client.query<{
         id: string;
@@ -234,11 +264,45 @@ export class OutboxRelay {
     );
   }
 
+  /**
+   * Declared cross-tenant operation: platform-wide row-level-security scope for this transaction,
+   * on the platform login, for the catalogued reason `outbox.relay` (see data/scope.ts).
+   */
+  private async declarePlatformScope(client: Queryable): Promise<void> {
+    await declarePlatformContext(client, this.options.schema, {
+      reason: 'outbox.relay',
+      correlationId: `outbox-relay-${randomUUID()}`,
+      actor: 'outbox-relay',
+    });
+  }
+
+  /** Runs one statement in its own transaction with platform-wide scope declared. */
+  private async platformWide<R extends pg.QueryResultRow>(
+    text: string,
+    values: unknown[],
+  ): Promise<pg.QueryResult<R>> {
+    const client = await platformPoolFor(this.options.pool).connect();
+    let failure: Error | undefined;
+    try {
+      await client.query('BEGIN');
+      await this.declarePlatformScope(client);
+      const result = await client.query<R>(text, values);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      failure = error as Error;
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release(failure);
+    }
+  }
+
   private async cleanup(): Promise<void> {
     if (Date.now() - this.#lastCleanup < 60 * 60_000) return;
     this.#lastCleanup = Date.now();
     const retention = Math.round((this.options.retentionMs ?? 7 * 24 * 3600_000) / 1000);
-    await this.options.pool.query(
+    await this.platformWide(
       `DELETE FROM ${this.#table} WHERE published_at < now() - make_interval(secs => $1)`,
       [retention],
     );
@@ -246,7 +310,7 @@ export class OutboxRelay {
 
   /** Rows that failed at least POISON_ATTEMPTS times and are still unpublished (diagnostics). */
   async setAside(): Promise<number> {
-    const result = await this.options.pool.query<{ count: string }>(
+    const result = await this.platformWide<{ count: string }>(
       `SELECT count(*)::text AS count FROM ${this.#table}
         WHERE published_at IS NULL AND attempts >= $1`,
       [POISON_ATTEMPTS],
@@ -256,8 +320,9 @@ export class OutboxRelay {
 
   /** Number of rows not yet published (for readiness and diagnostics). */
   async pending(): Promise<number> {
-    const result = await this.options.pool.query<{ count: string }>(
+    const result = await this.platformWide<{ count: string }>(
       `SELECT count(*)::text AS count FROM ${this.#table} WHERE published_at IS NULL`,
+      [],
     );
     return Number(result.rows[0]?.count ?? 0);
   }

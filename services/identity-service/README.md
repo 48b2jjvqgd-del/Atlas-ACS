@@ -1,8 +1,9 @@
 # Identity Service (`identity-service`)
 
 > **Stage 1A status:** implemented — users, roles (system and custom), permissions and issuer
-> memberships; principal resolution for other services; Keycloak user provisioning and invitations;
-> failed sign-in ingestion; escalation guards. Routes: `packages/contracts/src/http/v1/identity.ts`.
+> memberships; escalation guards. This is the tenant-facing half (ADR-042):
+> [identity-platform-service](../identity-platform-service/README.md) holds the platform database login and does
+> principal resolution, platform administration, Keycloak provisioning and sign-in ingestion. Routes: `packages/contracts/src/http/v1/identity.ts`.
 
 ## Responsibilities
 
@@ -10,13 +11,15 @@
 - Integration with an external OpenID Connect provider (Keycloak locally).
 - Source of the permission set used for permission-driven portal navigation.
 
+- Accepts issuer invitations (ADR-043). identity-platform-service processes them in the background.
+
 ## Does not own
 
 Cardholder authentication, which is the challenge-engine domain.
 
 ## Infrastructure dependencies
 
-`postgres`. Connection URLs are required configuration when declared; see [docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md).
+`postgres`, on its ordinary login only: it refuses to start with `PLATFORM_DATABASE_URL`. Connection URLs are required configuration when declared; see [docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md).
 
 ## Endpoints
 

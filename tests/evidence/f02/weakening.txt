@@ -1,0 +1,20 @@
+DETECTED request looks the account up | D-15: issuer invitations do not disclose whether an account exists > runs the same statements for every email and never looks the account up
+DETECTED answer contains an id | D-15: issuer invitations do not disclose whether an account exists > answers every email identically: accepted, with nothing but what the is
+DETECTED list shows the linked account before sign-in | D-15: issuer invitations do not disclose whether an account exists > does not let an administrator act on their own invitation, or withdraw
+DETECTED membership dated when processed | D-15: issuer invitations do not disclose whether an account exists > shows a member as they are once they sign in, with the invitation as st
+DETECTED worker ignores the revision | invitation worker > writes nothing from an older revision when the roles change while it waits for the provider
+DETECTED no lease on claimed invitations | invitation worker > processes each invitation once when several workers run at the same time
+DETECTED error text logged | invitation worker > keeps an invitation through a provider outage, backs off, and completes it afterwards
+DETECTED gives up after many attempts | invitation worker > caps the back-off and never gives up
+DETECTED withdrawal keeps the membership | invitation worker > withdraws the membership too when the invitation was already processed
+DETECTED issuer-service accepts a platform login | loadServiceConfig > platform database login (D-9) > is refused by a service whose platform process holds it, and not echoed
+DETECTED compose gives issuer-service the platform login | credentials given to containers > gives each platform database login to one process, and to the migration job
+DETECTED compose gives issuer-service the broker | credentials given to containers > gives issuer-service its ordinary database login only, and no broker or cache credential
+DETECTED issuer-service may call the privileged process | issuer-platform-service > refuses every caller but the gateway, above all issuer-service
+DETECTED privileged process skips the platform permission | issuer-platform-service > refuses a user who reads only their own issuer
+DETECTED DB: denial function accepts any event | platform-wide scope is a separate, catalogued, audited capability (D-9) > a compromised issuer-service request process (ADR-042) > can appen
+DETECTED DB: no row-level security on invitations | isolation catalogue > has row-level security enabled, owned by the migrator, on every tenant, outbox, directory and platform table
+DETECTED DB: invitation policy open to all | isolation catalogue > keys every policy on the database-held context, never on session settings, for every command
+DETECTED DB: platform function granted to issuer-service | isolation catalogue > gives every service schema the same context functions, out of reach of other services (G-6)
+DETECTED DB: password catalogue readable | platform-wide scope is a separate, catalogued, audited capability (D-9) > a compromised issuer-service request process (ADR-042) > cannot re
+not detected: 0

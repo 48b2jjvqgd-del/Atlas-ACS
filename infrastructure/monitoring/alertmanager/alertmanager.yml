@@ -1,0 +1,38 @@
+# Alert routing (ADR-039 slice B §7; owner brief of 22 December 2026).
+#
+# NOT OPERATIONAL. The receivers below have no destination: where alerts go (pager, e-mail, chat) and
+# who owns escalation are owner decision B-2. Alertmanager is not part of the Compose stack, and no
+# Prometheus here sends to it. Production alerting is operational only when destinations are set, this
+# file is deployed with Prometheus pointing at it, and a test notification has been received and
+# recorded. Validated in CI with amtool check-config.
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: platform-on-call
+  group_by: [alertname, service]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Security alerts (area=security): tenant isolation, privileged access, dead-letter approval,
+    # discard, audit relay. Critical ones repeat every hour until acknowledged.
+    - matchers: ['area="security"', 'severity="critical"']
+      receiver: security-on-call
+      repeat_interval: 1h
+    - matchers: ['area=~"security|tenant-isolation|privileged-access"']
+      receiver: security-on-call
+    - matchers: ['severity="info"']
+      receiver: platform-on-call
+      repeat_interval: 24h
+
+inhibit_rules:
+  # A bulk discard already covers the individual discard notice.
+  - source_matchers: ['alertname="AtlasDeadLetterBulkDiscard"']
+    target_matchers: ['alertname="AtlasDeadLetterDiscarded"']
+
+receivers:
+  # Escalation owner: to be named by the owner (B-2). Destination: none yet.
+  - name: security-on-call
+  # Escalation owner: to be named by the owner (B-2). Destination: none yet.
+  - name: platform-on-call

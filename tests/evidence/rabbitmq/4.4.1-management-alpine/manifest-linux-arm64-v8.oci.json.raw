@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "sha256:7187784b61c61773396878dac515766d052ef883e62f12c6d570a2d60700bfe0",
+    "size": 10081
+  },
+  "layers": [
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:9da433b04da59ef99c04cb4adb18de4b272fa6f5116efa4eb779876d95e50f39",
+      "size": 4205320
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:63f12d6f784a2cbc851ca6bbf6ea7cd9db92882018dc20106699c555b35b6c50",
+      "size": 46066738
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:709be780bbd2133a2bb8c3d28cf311dd3dc92a2ab459d8c8156eebf225f2ba09",
+      "size": 10034953
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:c68fdb2f7daf6c24364b1bedf38bd4e41f5a7aa5ce37f2922af8adec9b64ee90",
+      "size": 2527611
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:878097788aa0aca0df515d0dbe303fe527ddfcb8c8c8c7a0a16588a98742cc1f",
+      "size": 27009582
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:99bf220c395aa3204dbfdb89f1de4419253e40c8a791e4cf67cf6e1011fa0fbb",
+      "size": 193
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:d834edc4f5d77fdaf9ef57ce9d64137c195c99c76e0148f7e1a713cf6e734570",
+      "size": 109
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:972cf3a87ad354e5120405c0deb948466cc3ba04f2c021d0b15956791759bd31",
+      "size": 615
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:d1a413fd5128da3bf70fac8f16b60e7884cbd3cbc6d245e388fd4da37928db47",
+      "size": 829
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:7caaa466390d8c51ac2876278621e50739221e1325ab266704d90d321a058d63",
+      "size": 275
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:c82fd9ab5ce1ded89843442416beee4b4116e1505b655d43847d258f27d1fc2b",
+      "size": 4140596
+    }
+  ],
+  "annotations": {
+    "com.docker.official-images.bashbrew.arch": "arm64v8",
+    "org.opencontainers.image.base.digest": "sha256:9e8d71cb38e79473806efb6eeedd40238d5c42f77950e95bce005dc9f9fd3e98",
+    "org.opencontainers.image.base.name": "rabbitmq:4.4-alpine",
+    "org.opencontainers.image.created": "2026-12-09T21:49:03Z",
+    "org.opencontainers.image.revision": "4ad287295317ea1d9a577396fa28466a1bbf3430",
+    "org.opencontainers.image.source": "https://github.com/docker-library/rabbitmq.git#4ad287295317ea1d9a577396fa28466a1bbf3430:4.4/alpine/management",
+    "org.opencontainers.image.url": "https://hub.docker.com/_/rabbitmq",
+    "org.opencontainers.image.version": "4.4.1-management-alpine"
+  }
+}

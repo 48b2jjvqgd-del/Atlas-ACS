@@ -1,0 +1,29 @@
+# Slice B mutation run, 22 December 2026 (harness: slice-b-mutations.py; target: tests/integration/dead-letter-approval.test.ts)
+# First run:
+DETECTED: self-approval check removed (function) (1 failing)
+    × refuses a person deciding their own request, in the service and declaratively in the database 39ms
+DETECTED: digest comparison removed (1 failing)
+    × refuses an approval of anything but the exact digest, and a decision for another digest cannot exist 41ms
+DETECTED: freshness check removed (1 failing)
+    × needs a recent sign-in, read from the verified token 39ms
+DETECTED: second-factor check removed (1 failing)
+    × needs a hardware key where the policy requires one, and refuses everything without a policy 79ms
+DETECTED: executor participant check removed (1 failing)
+    × lets only the requester or the approver execute, once, even when executions race 85ms
+DETECTED: approved-state check at execution removed (1 failing)
+    × replays only after somebody else approved the exact request, and records both people 319ms
+SURVIVED: state graph: approved may go anywhere (0 failing)
+DETECTED: payload retention 30 -> 20 days (1 failing)
+    × purges released payloads after 30 days and deletes terminal metadata after 400, never anything else 275ms
+DETECTED: delete guard on dead letters removed (1 failing)
+    × purges released payloads after 30 days and deletes terminal metadata after 400, never anything else 195ms
+DETECTED: revalidation of dead letters at replay removed (1 failing)
+    × revalidates at execution: a dead letter that changed since approval stops the request 252ms
+DETECTED: action permission check on request removed (1 failing)
+    × needs the discard permission to ask, and the approve permission to decide 25ms
+rc=0
+
+# One mutation SURVIVED the first run (state graph). Test added: an executed request cannot be re-opened by a row the CHECKs accept.
+# Rerun of that mutation after the test was added:
+DETECTED: state graph: approved may go anywhere (1 failing)
+    × replays only after somebody else approved the exact request, and records both people 304ms

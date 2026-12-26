@@ -1,0 +1,107 @@
+# Dead-letter custody alerts (ADR-039 slice B, increment B1; docs/security/F02_SLICE_B_DESIGN.md §7).
+#
+# Labels: severity (critical, warning, info) and area. area=security routes to the security on-call
+# receiver in infrastructure/monitoring/alertmanager/alertmanager.yml, which has NO destination yet
+# (owner decision B-2). Until destinations are configured and a test notification has been received,
+# these alerts notify nobody. Tested with promtool: atlas-custody.test.yml.
+groups:
+  - name: atlas-dead-letter-custody
+    rules:
+      - alert: AtlasApprovalBypassAttempt
+        # Somebody tried to decide their own request, execute a request they are not part of, approve
+        # a digest other than the request's, or replay alone where single-person mode is not listed.
+        expr: sum by (action, reason) (increase(atlas_custody_refusals_total{reason=~"self-approval|not-participant|digest-mismatch|single-person"}[10m])) > 0
+        labels:
+          severity: critical
+          area: security
+        annotations:
+          summary: 'Dead-letter approval control refused an attempt to get around it'
+          runbook: 'The failed audit entry messaging.dead-letter.request-*-refused names the actor and request. Treat the account as suspect until explained.'
+
+      - alert: AtlasApproverAuthenticationRefused
+        # Approvals refused for a stale sign-in or a missing second factor, repeatedly.
+        expr: sum by (reason) (increase(atlas_custody_refusals_total{reason=~"stale-authentication|second-factor"}[10m])) >= 3
+        labels:
+          severity: warning
+          area: security
+        annotations:
+          summary: 'Repeated approvals refused for authentication'
+          runbook: 'Check the refused audit entries; repeated second-factor refusals may be a stolen session.'
+
+      - alert: AtlasApprovalPolicyUnset
+        # Approvals are impossible: the deployment has no approval policy or no freshness value (B-1).
+        expr: sum(increase(atlas_custody_refusals_total{reason="policy-unset"}[10m])) > 0
+        labels:
+          severity: warning
+          area: platform
+        annotations:
+          summary: 'Dead-letter approvals refused: no approval policy recorded'
+          runbook: 'Run the migration with ATLAS_ENV and ATLAS_APPROVAL_FRESHNESS_SECONDS (owner decision B-1).'
+
+      - alert: AtlasPrivilegedRequestNotCompleted
+        # Requests rejected, cancelled or expired: normal in small numbers, recorded for review.
+        expr: sum by (action, event) (increase(atlas_custody_request_events_total{event=~"rejected|cancelled|expired"}[1h])) > 0
+        labels:
+          severity: info
+          area: security
+        annotations:
+          summary: 'Dead-letter requests were rejected, cancelled or expired'
+          runbook: 'Review the requests (GET /v1/dead-letters/requests?state=...). A pattern of rejections may show pressure to approve.'
+
+      - alert: AtlasDeadLetterReplayVolume
+        # Unusual replay activity: many approved replays executed in an hour.
+        expr: sum(increase(atlas_custody_replay_outcomes_total[1h])) > 200
+        labels:
+          severity: warning
+          area: security
+        annotations:
+          summary: 'Unusually many dead letters replayed in an hour'
+          runbook: 'Compare with the change record; each replay names its requester and approver in the audit trail.'
+
+      - alert: AtlasDeadLetterReplayFailing
+        # Replays that the broker refused, or whose outcome is unknown.
+        expr: sum(increase(atlas_custody_replay_outcomes_total{outcome=~"returned|unknown"}[15m])) >= 3
+        labels:
+          severity: warning
+          area: platform
+        annotations:
+          summary: 'Dead-letter replays are failing'
+          runbook: 'Unknown outcomes can be requested again after ten minutes; check the broker and the custody-service log.'
+
+      - alert: AtlasDeadLetterDiscarded
+        # Every discard is destructive (D-7), even when approved.
+        expr: sum(increase(atlas_custody_discarded_total[5m])) > 0
+        labels:
+          severity: info
+          area: security
+        annotations:
+          summary: 'Dead letters were discarded'
+          runbook: 'Each discard has an audit event naming the requester and approver.'
+
+      - alert: AtlasDeadLetterBulkDiscard
+        expr: sum(increase(atlas_custody_discarded_total[1h])) > 100
+        labels:
+          severity: critical
+          area: security
+        annotations:
+          summary: 'More than 100 dead letters discarded in an hour'
+          runbook: 'Confirm with both approvers at once; suspend their dead-letter permissions if unexplained.'
+
+      - alert: AtlasAuditRelayFailing
+        # Audit events are committed but not reaching the audit service (any service's outbox).
+        expr: sum by (service) (increase(atlas_outbox_relayed_total{outcome=~"failed|set-aside"}[10m])) > 0
+        labels:
+          severity: critical
+          area: security
+        annotations:
+          summary: 'Audit events are not being relayed'
+          runbook: 'The events stay in the outbox; check the broker and the set-aside rows before they accumulate.'
+
+      - alert: AtlasCustodyRetentionFailed
+        expr: sum(increase(atlas_custody_retention_total{kind="failed"}[3h])) > 0
+        labels:
+          severity: warning
+          area: platform
+        annotations:
+          summary: 'Custody retention failed'
+          runbook: 'Payloads past 30 days may still be held; see the custody-service log.'

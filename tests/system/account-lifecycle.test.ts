@@ -16,7 +16,7 @@ import {
  *    factor, and makes the provider demand TOTP enrolment at the next sign-in.
  *
  * Fresh synthetic accounts are created at Keycloak with a known password (through the
- * identity-service admin client), then linked to ATLAS by inviting the same address.
+ * identity-platform-service admin client), then linked to ATLAS by inviting the same address.
  */
 const realmAdmin = `${KEYCLOAK}/admin/realms/atlas`;
 const created: string[] = [];
@@ -27,8 +27,8 @@ async function adminToken(): Promise<string> {
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       grant_type: 'client_credentials',
-      client_id: 'atlas-svc-identity-service',
-      client_secret: process.env.KEYCLOAK_CLIENT_SECRET_IDENTITY_SERVICE!,
+      client_id: 'atlas-svc-identity-platform-service',
+      client_secret: process.env.KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE!,
     }),
   });
   return ((await response.json()) as { access_token: string }).access_token;
@@ -67,10 +67,25 @@ async function issuerAccount(label: string) {
     displayName: `Synthetic ${label}`,
     roles: ['reporting-user'],
   });
-  expect(invited.status).toBe(201);
-  const user = new PortalUser();
-  await user.signIn(email);
-  return { email, subject, user, userId: invited.body.data.id as string };
+  expect(invited.status).toBe(202);
+  // The account is linked in the background (ADR-043); until then a sign-in has no access.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const user = new PortalUser();
+    if (
+      !(await user.signIn(email).then(
+        () => true,
+        () => false,
+      ))
+    )
+      continue;
+    const session = await user.session();
+    const principal = session.body?.data?.principal as
+      { userId: string; tenants: { tenantId: string }[] } | undefined;
+    if (principal?.tenants?.some((tenant) => tenant.tenantId === MERIDIAN))
+      return { email, subject, user, userId: principal.userId };
+  }
+  throw new Error(`${email} did not become a member of the issuer in time`);
 }
 
 afterAll(async () => {

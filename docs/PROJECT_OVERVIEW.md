@@ -47,7 +47,7 @@ See [ROADMAP.md](roadmap/ROADMAP.md) for when each capability is planned.
 - **Contracts first.** Inter-service APIs and events are defined in `@atlas/contracts`, validated at
   runtime and exportable as JSON Schema.
 - **Open source first**, preferring permissive licences; licences are tracked in
-  [MIGRATION_STRATEGY.md](MIGRATION_STRATEGY.md#dependency-and-licence-register).
+  [MIGRATION_STRATEGY.md](MIGRATION_STRATEGY.md#dependency-and-licence-review).
 - **Automated quality gates** on every change: formatting, linting, type-checking, unit, smoke,
   integration and end-to-end tests, container builds and dependency audit.
 - **Synthetic data only.** No real card, cardholder or transaction data is used at any stage of

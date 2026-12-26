@@ -68,7 +68,13 @@ export const auditChangeSchema = z.object({
 
 export const activityRecordedV1 = defineEvent({
   type: 'atlas.platform.activity-recorded.v1',
-  producers: ['api-gateway', 'identity-service', 'issuer-service', 'audit-service'],
+  producers: [
+    'api-gateway',
+    'identity-service',
+    'issuer-service',
+    'audit-service',
+    'custody-service',
+  ],
   description: 'An audited action happened: who did what, to which resource, with what result.',
   dataSchema: z.object({
     occurredAt: isoTimestampSchema,

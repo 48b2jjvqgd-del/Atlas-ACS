@@ -9,16 +9,17 @@ import {
   enqueueEvent,
   EVENTS_EXCHANGE,
   EventPublisher,
-  inScope,
+  declarePlatformContext,
+  inPlatformScope,
+  platformPoolFor,
   OutboxRelay,
   POISON_ATTEMPTS,
   subscribe,
-  systemScope,
   type PostgresConnector,
   type RabbitMqConnector,
 } from '@atlas/service-kit';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createTestDatabase, withClient, type TestDatabase } from './database.js';
+import { createTestDatabase, platformFor, withClient, type TestDatabase } from './database.js';
 import { infrastructure } from './env.js';
 
 /**
@@ -62,6 +63,7 @@ afterAll(async () => {
 function postgres(service: ServiceName, schema: string, name: string): PostgresConnector {
   const connector = createPostgresConnector({
     url: db.roleUrl(service),
+    platformUrl: db.platformRoleUrl(service),
     applicationName: `it-ordering-${name}-${runId}`,
     logger,
     tenantContextSchema: schema,
@@ -91,6 +93,9 @@ function switchableConnector(name: string): RabbitMqConnector & { restore(): voi
   cleanup.push(() => down.close());
   let current = down;
   return {
+    get username() {
+      return current.username;
+    },
     connection: () => current.connection(),
     createConfirmChannel: () => current.createConfirmChannel(),
     check: () => current.check(),
@@ -162,15 +167,17 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const outboxRow = async (pg: PostgresConnector, id: string) =>
   (
-    await pg.pool.query<{
-      attempts: number;
-      published_at: Date | null;
-      last_error: string | null;
-      set_aside: boolean;
-    }>(
-      `SELECT attempts, published_at, last_error, next_attempt_at > now() AS set_aside
+    await inPlatformScope(pg.pool, platformFor('issuer'), (c) =>
+      c.query<{
+        attempts: number;
+        published_at: Date | null;
+        last_error: string | null;
+        set_aside: boolean;
+      }>(
+        `SELECT attempts, published_at, last_error, next_attempt_at > now() AS set_aside
          FROM issuer.outbox WHERE id = $1`,
-      [id],
+        [id],
+      ),
     )
   ).rows[0]!;
 
@@ -182,13 +189,14 @@ describe('outbox ordering: one relay', () => {
     const type = eventTypeFor('single-tx');
     const received = await observe(type);
     const events = Array.from({ length: 25 }, (_, n) => envelope(type, n));
-    await inScope(pg.pool, systemScope, async (client) => {
+    await inPlatformScope(pg.pool, platformFor('issuer'), async (client) => {
       for (const e of events) await enqueueEvent(client, 'issuer', e);
     });
     // All rows share created_at (transaction start time): created_at alone could not order them.
-    const createdAt = await pg.pool.query(
-      'SELECT DISTINCT created_at FROM issuer.outbox WHERE id = ANY($1)',
-      [events.map((e) => e.id)],
+    const createdAt = await inPlatformScope(pg.pool, platformFor('issuer'), (c) =>
+      c.query('SELECT DISTINCT created_at FROM issuer.outbox WHERE id = ANY($1)', [
+        events.map((e) => e.id),
+      ]),
     );
     expect(createdAt.rowCount).toBe(1);
 
@@ -206,12 +214,14 @@ describe('outbox ordering: one relay', () => {
     const late = envelope(type, 2);
 
     // Transaction A starts and writes first, but commits last.
-    const a = await pg.pool.connect();
+    const a = await platformPoolFor(pg.pool).connect();
     try {
       await a.query('BEGIN');
-      await a.query(`SELECT issuer.begin_tenant_context('all', '{}')`);
+      await declarePlatformContext(a, 'issuer', platformFor('issuer'));
       await enqueueEvent(a, 'issuer', early);
-      await inScope(pg.pool, systemScope, (client) => enqueueEvent(client, 'issuer', late));
+      await inPlatformScope(pg.pool, platformFor('issuer'), (client) =>
+        enqueueEvent(client, 'issuer', late),
+      );
       await relayer.drain(); // sees only the committed row
       await a.query('COMMIT');
     } finally {
@@ -221,9 +231,11 @@ describe('outbox ordering: one relay', () => {
     await eventually(() => received.length >= 2);
 
     // Neither created_at nor relay_sequence reflects commit order: both say "early" came first.
-    const rows = await pg.pool.query<{ id: string }>(
-      'SELECT id FROM issuer.outbox WHERE id = ANY($1) ORDER BY relay_sequence',
-      [[early.id, late.id]],
+    const rows = await inPlatformScope(pg.pool, platformFor('issuer'), (c) =>
+      c.query<{ id: string }>(
+        'SELECT id FROM issuer.outbox WHERE id = ANY($1) ORDER BY relay_sequence',
+        [[early.id, late.id]],
+      ),
     );
     expect(rows.rows.map((r) => r.id)).toEqual([early.id, late.id]);
     // ...yet the event that committed first was published first. Consumers must not assume order.
@@ -237,7 +249,9 @@ describe('outbox ordering: one relay', () => {
     const connector = switchableConnector('outage');
     const events = Array.from({ length: 8 }, (_, n) => envelope(type, n));
     for (const e of events) {
-      await inScope(pg.pool, systemScope, (client) => enqueueEvent(client, 'issuer', e));
+      await inPlatformScope(pg.pool, platformFor('issuer'), (client) =>
+        enqueueEvent(client, 'issuer', e),
+      );
     }
     const relayer = relay(pg, connector);
     relayer.start();
@@ -275,7 +289,9 @@ describe('outbox ordering: poison rows', () => {
         await super.publishEnvelope(e, trace);
       }
     }
-    await inScope(pg.pool, systemScope, (client) => enqueueEvent(client, 'issuer', poison));
+    await inPlatformScope(pg.pool, platformFor('issuer'), (client) =>
+      enqueueEvent(client, 'issuer', poison),
+    );
     const relayer = relay(pg, broker('poison'), {
       publisher: new SelectivePublisher(broker('poison-publisher'), 'issuer-service', {
         logger,
@@ -294,7 +310,9 @@ describe('outbox ordering: poison rows', () => {
     // Rows behind it: the poison row is set aside and they are published in order.
     const healthy = [envelope(type, 101), envelope(type, 102), envelope(type, 103)];
     for (const e of healthy) {
-      await inScope(pg.pool, systemScope, (client) => enqueueEvent(client, 'issuer', e));
+      await inPlatformScope(pg.pool, platformFor('issuer'), (client) =>
+        enqueueEvent(client, 'issuer', e),
+      );
     }
     await eventually(() => received.length >= healthy.length);
     expect(received).toEqual(healthy.map((e) => e.id));
@@ -306,9 +324,9 @@ describe('outbox ordering: poison rows', () => {
 
     // Once it can be published (cause fixed, back-off elapsed) it is delivered — exactly once.
     poisonAccepted = true;
-    await pg.pool.query('UPDATE issuer.outbox SET next_attempt_at = now() WHERE id = $1', [
-      poison.id,
-    ]);
+    await inPlatformScope(pg.pool, platformFor('issuer'), (c) =>
+      c.query('UPDATE issuer.outbox SET next_attempt_at = now() WHERE id = $1', [poison.id]),
+    );
     await eventually(() => received.includes(poison.id));
     await relayer.stop();
     expect(received.filter((id) => id === poison.id)).toHaveLength(1);
@@ -356,7 +374,9 @@ describe('outbox ordering: several relay instances', () => {
         for (let n = 0; n < 25; n += 1) {
           const e = envelope(type, writer * 100 + n);
           ids.push(e.id);
-          await inScope(writers.pool, systemScope, (client) => enqueueEvent(client, 'issuer', e));
+          await inPlatformScope(writers.pool, platformFor('issuer'), (client) =>
+            enqueueEvent(client, 'issuer', e),
+          );
         }
       }),
     );
@@ -371,9 +391,11 @@ describe('outbox ordering: several relay instances', () => {
     expect([...publishedBy.values()].filter((count) => count > 0).length).toBeGreaterThan(1);
 
     // Measured, not asserted: how far arrival order departs from insertion order.
-    const sequence = await writers.pool.query<{ id: string }>(
-      'SELECT id FROM issuer.outbox WHERE id = ANY($1) ORDER BY relay_sequence',
-      [ids],
+    const sequence = await inPlatformScope(writers.pool, platformFor('issuer'), (c) =>
+      c.query<{ id: string }>(
+        'SELECT id FROM issuer.outbox WHERE id = ANY($1) ORDER BY relay_sequence',
+        [ids],
+      ),
     );
     const position = new Map(sequence.rows.map((row, index) => [row.id, index]));
     let inversions = 0;
@@ -392,7 +414,9 @@ describe('outbox ordering: several relay instances', () => {
     const crashing = postgres('issuer-service', 'issuer', 'crash');
     const events = Array.from({ length: 10 }, (_, n) => envelope(type, n));
     for (const e of events) {
-      await inScope(crashing.pool, systemScope, (client) => enqueueEvent(client, 'issuer', e));
+      await inPlatformScope(crashing.pool, platformFor('issuer'), (client) =>
+        enqueueEvent(client, 'issuer', e),
+      );
     }
     let published = 0;
     class CrashingPublisher extends EventPublisher {
@@ -405,7 +429,8 @@ describe('outbox ordering: several relay instances', () => {
             client.query(
               `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
                 WHERE application_name = $1 AND state = 'idle in transaction'`,
-              [`it-ordering-crash-${runId}`],
+              // The relay runs on the platform pool (D-9), whose connections carry this suffix.
+              [`it-ordering-crash-${runId}#platform`],
             ),
           );
         }
@@ -464,7 +489,9 @@ describe('the audit consumer does not depend on order', () => {
           failedOnce.add(event.id);
           throw new Error('transient failure');
         }
-        await inScope(auditPg.pool, systemScope, (client) => appendRecord(client, event));
+        await inPlatformScope(auditPg.pool, platformFor('audit'), (client) =>
+          appendRecord(client, event),
+        );
       },
     });
     cleanup.push(async () => {
@@ -521,7 +548,7 @@ describe('the audit consumer does not depend on order', () => {
           const e = activity(fromIdentity ? 'identity-service' : 'issuer-service', n, tenantId);
           sent.push(e);
           const pg = fromIdentity ? identityPg : issuerPg;
-          await inScope(pg.pool, systemScope, (client) =>
+          await inPlatformScope(pg.pool, platformFor('issuer'), (client) =>
             enqueueEvent(client, fromIdentity ? 'identity' : 'issuer', e),
           );
         }
@@ -535,7 +562,7 @@ describe('the audit consumer does not depend on order', () => {
     const ids = sent.map((e) => e.id);
     // Read with platform scope: without a tenant context RLS hides every row.
     const count = () =>
-      inScope(auditPg.pool, systemScope, async (client) =>
+      inPlatformScope(auditPg.pool, platformFor('audit'), async (client) =>
         Number(
           (
             await client.query<{ count: string }>(
@@ -552,13 +579,13 @@ describe('the audit consumer does not depend on order', () => {
     expect(failedOnce.size).toBeGreaterThan(0);
     expect(await count()).toBe(ids.length); // each event once, duplicates ignored
     for (const chain of [...tenants, null]) {
-      const result = await inScope(auditPg.pool, systemScope, (client) =>
+      const result = await inPlatformScope(auditPg.pool, platformFor('audit'), (client) =>
         verifyChain(client, chainOf(chain)),
       );
       expect(result.valid, `chain ${chainOf(chain)}`).toBe(true);
     }
     // The chain order is arrival order, which differs from the order the events were written.
-    const order = await inScope(auditPg.pool, systemScope, (client) =>
+    const order = await inPlatformScope(auditPg.pool, platformFor('audit'), (client) =>
       client.query<{ id: string }>(
         'SELECT id FROM audit.audit_record WHERE id = ANY($1) ORDER BY sequence',
         [ids],

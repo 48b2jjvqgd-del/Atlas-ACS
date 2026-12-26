@@ -17,6 +17,11 @@ export interface ServiceMetrics {
   messagesConsumed: Counter<'event_type' | 'outcome'>;
   /** Outbox relay results, by outcome (published, failed, set-aside). */
   outboxRelayed: Counter<'outcome'>;
+  /**
+   * Platform-wide (all issuers) database scope declared by this process, by catalogued reason and
+   * whether that reason is routine (ADR-042). Reasons are a fixed catalogue: low cardinality.
+   */
+  platformScopeDeclared: Counter<'reason' | 'routine'>;
 }
 
 export function createServiceMetrics(service: string): ServiceMetrics {
@@ -51,5 +56,74 @@ export function createServiceMetrics(service: string): ServiceMetrics {
     registers: [registry],
   });
 
-  return { registry, httpRequestDuration, accessDenied, messagesConsumed, outboxRelayed };
+  const platformScopeDeclared = new Counter({
+    name: 'atlas_platform_scope_declared_total',
+    help: 'Platform-wide (all issuers) database scope declared, by catalogued reason and routine flag',
+    labelNames: ['reason', 'routine'] as const,
+    registers: [registry],
+  });
+
+  return {
+    registry,
+    httpRequestDuration,
+    accessDenied,
+    messagesConsumed,
+    outboxRelayed,
+    platformScopeDeclared,
+  };
+}
+
+/**
+ * Dead-letter custody metrics (ADR-039 slice B), registered only by custody-service. Labels are fixed
+ * vocabularies: an action, an event, a refusal reason or an outcome. Never ids or owners.
+ */
+export interface CustodyMetrics {
+  /** requested, approved, rejected, cancelled, expired, executed; by action (replay, discard). */
+  requestEvents: Counter<'action' | 'event'>;
+  /**
+   * Refused privileged operations, by action and reason: self-approval, digest-mismatch,
+   * stale-authentication, second-factor, policy-unset, not-eligible, not-participant, expired,
+   * wrong-state, single-person.
+   */
+  refusals: Counter<'action' | 'reason'>;
+  /** Replayed dead letters by outcome: replayed, returned, unknown. */
+  replayOutcomes: Counter<'outcome'>;
+  /** Dead letters discarded (payload purged by an approved discard). */
+  discarded: Counter;
+  /** Retention results by kind: payload-purged, dead-letter-deleted, request-deleted, failed. */
+  retention: Counter<'kind'>;
+}
+
+export function createCustodyMetrics(registry: Registry): CustodyMetrics {
+  return {
+    requestEvents: new Counter({
+      name: 'atlas_custody_request_events_total',
+      help: 'Privileged dead-letter request events, by action and event',
+      labelNames: ['action', 'event'] as const,
+      registers: [registry],
+    }),
+    refusals: new Counter({
+      name: 'atlas_custody_refusals_total',
+      help: 'Refused privileged dead-letter operations, by action and reason',
+      labelNames: ['action', 'reason'] as const,
+      registers: [registry],
+    }),
+    replayOutcomes: new Counter({
+      name: 'atlas_custody_replay_outcomes_total',
+      help: 'Replayed dead letters, by outcome (replayed, returned, unknown)',
+      labelNames: ['outcome'] as const,
+      registers: [registry],
+    }),
+    discarded: new Counter({
+      name: 'atlas_custody_discarded_total',
+      help: 'Dead letters discarded by an approved request',
+      registers: [registry],
+    }),
+    retention: new Counter({
+      name: 'atlas_custody_retention_total',
+      help: 'Custody retention results, by kind',
+      labelNames: ['kind'] as const,
+      registers: [registry],
+    }),
+  };
 }

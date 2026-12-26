@@ -51,6 +51,11 @@ export interface VerifiedUserToken {
   name: string | undefined;
   /** Authentication methods used for this sign-in, e.g. ["pwd", "otp"]. */
   amr: string[];
+  /**
+   * When the user last actually authenticated (`auth_time`, from the signed token), not when the
+   * gateway session started. Undefined when the token does not carry it. ADR-039 approvals need it.
+   */
+  authTime: Date | undefined;
   expiresAt: Date;
   /** The raw token, for forwarding to another service on the user's behalf. Never log it. */
   raw: string;
@@ -136,6 +141,10 @@ export function createTokenVerifier(options: TokenVerifierOptions): TokenVerifie
         amr: Array.isArray(payload.amr)
           ? payload.amr.filter((v): v is string => typeof v === 'string')
           : [],
+        authTime:
+          typeof payload.auth_time === 'number' && Number.isFinite(payload.auth_time)
+            ? new Date(payload.auth_time * 1000)
+            : undefined,
         expiresAt: new Date((payload.exp ?? 0) * 1000),
         raw: token,
       };

@@ -1,7 +1,7 @@
 import type { ServiceName } from '@atlas/contracts';
 import { atlasEnvironments, type AtlasEnvironment } from '@atlas/shared';
 import { resolveSecret } from '@atlas/security';
-import { serviceRoles, servicePasswordVariable } from '../roles.js';
+import { platformPasswordVariable, serviceRoles, servicePasswordVariable } from '../roles.js';
 
 /**
  * Database tooling connections. All support the *_FILE secret convention.
@@ -27,19 +27,27 @@ export function adminDatabaseUrl(env = process.env): string {
 export function rolePasswords(env = process.env): {
   migratorPassword: string;
   servicePasswords: Partial<Record<ServiceName, string>>;
+  platformPasswords: Partial<Record<ServiceName, string>>;
 } {
   const migratorPassword = resolveSecret(env, 'DB_PASSWORD_MIGRATOR');
   if (!migratorPassword) throw new Error('Set DB_PASSWORD_MIGRATOR (see .env.example)');
   const servicePasswords: Partial<Record<ServiceName, string>> = {};
+  const platformPasswords: Partial<Record<ServiceName, string>> = {};
   const missing: string[] = [];
-  for (const { service } of serviceRoles()) {
+  for (const { service, platformRole } of serviceRoles()) {
     const variable = servicePasswordVariable(service);
     const value = resolveSecret(env, variable);
     if (value) servicePasswords[service] = value;
     else missing.push(variable);
+    if (platformRole) {
+      const platformVariable = platformPasswordVariable(service);
+      const platformValue = resolveSecret(env, platformVariable);
+      if (platformValue) platformPasswords[service] = platformValue;
+      else missing.push(platformVariable);
+    }
   }
   if (missing.length > 0) throw new Error(`Set ${missing.join(', ')} (see .env.example)`);
-  return { migratorPassword, servicePasswords };
+  return { migratorPassword, servicePasswords, platformPasswords };
 }
 
 export function atlasEnvironment(env = process.env): AtlasEnvironment {

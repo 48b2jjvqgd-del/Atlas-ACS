@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { serviceCatalog, type ServiceName } from '@atlas/contracts';
+import { platformProcessOwner, serviceCatalog, type ServiceName } from '@atlas/contracts';
 import {
   createLogger,
   createServiceMetrics,
@@ -23,6 +23,7 @@ import { loadServiceConfig } from './config.js';
 import { createPostgresConnector } from './connectors/postgres.js';
 import { createRabbitMqConnector } from './connectors/rabbitmq.js';
 import { createValkeyConnector } from './connectors/valkey.js';
+import { observePlatformScope, routinePlatformReasons } from './data/scope.js';
 import { ReadinessRegistry } from './health.js';
 import { createServiceClient, type ServiceClient } from './http-client.js';
 import type {
@@ -100,14 +101,17 @@ export async function createService<TShape extends z.ZodRawShape>(
   const catalogue = serviceCatalog[definition.name];
   const connectionName = `${definition.name}@${definition.version}`;
 
-  if (config.DATABASE_URL) {
+  // A privileged process (D-9) has the platform login only, on the schema of the service it works for.
+  const owner = platformProcessOwner(definition.name);
+  const contextSchema = serviceCatalog[owner ?? definition.name].dataStores.postgresSchema;
+  const databaseUrl = owner ? config.PLATFORM_DATABASE_URL : config.DATABASE_URL;
+  if (databaseUrl) {
     infrastructure.postgres = createPostgresConnector({
-      url: config.DATABASE_URL,
+      url: databaseUrl,
+      ...(config.PLATFORM_DATABASE_URL ? { platformUrl: config.PLATFORM_DATABASE_URL } : {}),
       applicationName: connectionName,
       logger,
-      ...(catalogue.dataStores.postgresSchema
-        ? { tenantContextSchema: catalogue.dataStores.postgresSchema }
-        : {}),
+      ...(contextSchema ? { tenantContextSchema: contextSchema } : {}),
     });
     readiness.register('postgres', infrastructure.postgres.check);
   }
@@ -130,6 +134,14 @@ export async function createService<TShape extends z.ZodRawShape>(
   }
 
   const metrics = createServiceMetrics(definition.name);
+  // ADR-042 monitoring: every platform-wide declaration of this process becomes a metric, so that
+  // non-routine or unexpected platform-wide access can raise an alert (infrastructure/monitoring).
+  observePlatformScope(({ reason }) =>
+    metrics.platformScopeDeclared.inc({
+      reason,
+      routine: String(routinePlatformReasons.has(reason)),
+    }),
+  );
 
   // ---- Security (Stage 1A)
   const internalIssuer = config.OIDC_INTERNAL_URL ?? config.OIDC_ISSUER_URL;
@@ -189,13 +201,13 @@ export async function createService<TShape extends z.ZodRawShape>(
       throw new Error(`${definition.name} verifies tokens but has no OIDC issuer`);
     let principals = overrides.principals ?? security.principals?.(context);
     if (!principals) {
-      const identity = clients['identity-service'];
-      if (!identity) {
+      const principalService = clients['identity-platform-service'];
+      if (!principalService) {
         throw new Error(
-          `${definition.name} must declare identity-service in security.calls to resolve principals`,
+          `${definition.name} must declare identity-platform-service in security.calls to resolve principals`,
         );
       }
-      principals = createRemotePrincipalResolver({ identityService: identity });
+      principals = createRemotePrincipalResolver({ principalService });
     }
     const recordDenied = security.onDenied?.(context);
     installAccessControl(app, {

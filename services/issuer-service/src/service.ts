@@ -21,13 +21,10 @@ import {
   defineService,
   diffFields,
   enqueueEvent,
-  EventPublisher,
   inScope,
   isUniqueViolation,
-  OutboxRelay,
   readPackageVersion,
   scopeFor,
-  systemScope,
   tenantScope,
 } from '@atlas/service-kit';
 import { AtlasError } from '@atlas/shared';
@@ -40,6 +37,10 @@ import * as repo from './repository.js';
  * The issuer (tenant) registry: profiles, lifecycle and versioned configuration. Every change is
  * audited inside the same transaction (transactional outbox). Access is decided per request from
  * the caller's verified principal; row-level security backs that up in the database.
+ *
+ * This process serves issuer requests and holds the ordinary database login only. Everything that
+ * spans issuers (outbox relay, offboarding completion, the platform-wide listing) runs in
+ * issuer-platform-service, with its own credentials (D-9, ADR-042).
  */
 const meta = (request: FastifyRequest) => ({
   correlationId: request.correlationId,
@@ -68,17 +69,15 @@ const actor = (request: FastifyRequest) => ({
 export const definition = defineService({
   name: 'issuer-service',
   version: readPackageVersion(import.meta.url),
-  dependencies: ['postgres', 'rabbitmq'],
+  // No broker and no platform login: issuer-platform-service relays the outbox (D-9, ADR-042).
+  dependencies: ['postgres'],
   configShape: {
-    OUTBOX_RELAY_INTERVAL_MS: positiveIntSchema.default(250),
     /** Offboarding grace period (ADR-041): pending, and cancellable, for this long. */
     OFFBOARDING_GRACE_PERIOD_MS: positiveIntSchema.default(7 * 24 * 3600_000),
-    /** How often due offboardings are completed. */
-    OFFBOARDING_CHECK_INTERVAL_MS: positiveIntSchema.default(60_000),
   },
   security: {
     verifyTokens: true,
-    calls: ['identity-service'],
+    calls: ['identity-platform-service'],
     onDenied: (context) => async (event) => {
       await audit.recordDetached(
         context.infrastructure.postgres!.pool,
@@ -89,48 +88,6 @@ export const definition = defineService({
   },
   async register(app, context) {
     const pool = context.infrastructure.postgres!.pool;
-    const publisher = new EventPublisher(context.infrastructure.rabbitmq!, 'issuer-service', {
-      logger: context.logger,
-    });
-    const relay = new OutboxRelay({
-      pool,
-      schema: 'issuer',
-      publisher,
-      logger: context.logger,
-      metrics: context.metrics,
-      intervalMs: context.config.OUTBOX_RELAY_INTERVAL_MS,
-    });
-    relay.start();
-    context.onShutdown(() => relay.stop());
-
-    // ---- Offboarding grace period (ADR-041): complete offboardings whose grace period has ended.
-    const completeDueOffboardings = async () => {
-      try {
-        await inScope(pool, systemScope, async (client) => {
-          for (const { before, after } of await repo.completeDueOffboardings(client, 50)) {
-            await audit.record(client, randomUUID(), {
-              actor: { type: 'system', id: 'issuer-service' },
-              tenantId: after.id,
-              action: 'issuer.offboarded',
-              resource: { type: 'issuer', id: after.id, name: after.displayName },
-              outcome: 'success',
-              changes: [{ field: 'status', before: before.status, after: after.status }],
-              reason: 'Offboarding grace period ended',
-            });
-            context.logger.info({ tenantId: after.id }, 'offboarding completed');
-          }
-        });
-      } catch (error) {
-        context.logger.error({ error }, 'completing due offboardings failed; will retry');
-      }
-    };
-    const offboardingTimer = setInterval(
-      () => void completeDueOffboardings(),
-      context.config.OFFBOARDING_CHECK_INTERVAL_MS,
-    );
-    offboardingTimer.unref();
-    context.onShutdown(async () => clearInterval(offboardingTimer));
-
     // ---------------------------------------------------------------- registry
     app.get(
       '/v1/tenants',
@@ -139,6 +96,13 @@ export const definition = defineService({
         const query = request.query as z.infer<typeof listTenantsQuerySchema>;
         // The caller sees exactly the issuers on which they hold issuer.read.
         const scope = scopeFor(request.authz!, 'issuer.read');
+        // Platform-wide listing is served by issuer-platform-service, to which the gateway sends
+        // it. This process has no login that could answer it (D-9).
+        if (scope.kind === 'all') {
+          throw new AtlasError('FORBIDDEN', {
+            detail: 'Platform-wide issuer listing is served by issuer-platform-service',
+          });
+        }
         const { rows, total } = await inScope(pool, scope, (client) =>
           repo.listTenants(client, query),
         );
@@ -158,10 +122,13 @@ export const definition = defineService({
       async (request, reply): Promise<SuccessEnvelope<TenantSummary>> => {
         const body = request.body as z.infer<typeof createTenantBodySchema>;
         const settings = issuerSettingsSchema.parse(body.settings ?? {});
-        const tenant = await inScope(pool, systemScope, async (client) => {
+        // Created in the new issuer's own scope: no platform-wide scope is needed (F-02).
+        const id = randomUUID();
+        const tenant = await inScope(pool, tenantScope(id), async (client) => {
           let created: TenantSummary;
           try {
             created = await repo.insertTenant(client, {
+              id,
               slug: body.slug,
               displayName: body.displayName,
               internalReference: body.internalReference,
@@ -416,11 +383,14 @@ export const definition = defineService({
       '/v1/internal/tenants/:tenantId',
       {
         schema: { params: tenantParamsSchema },
-        config: { access: { kind: 'service', callers: ['identity-service'] } },
+        config: {
+          access: { kind: 'service', callers: ['identity-service', 'identity-platform-service'] },
+        },
       },
       async (request): Promise<SuccessEnvelope<TenantSummary>> => {
         const { tenantId } = request.params as z.infer<typeof tenantParamsSchema>;
-        const tenant = await inScope(pool, systemScope, (client) =>
+        // The caller names exactly one issuer, so the read is scoped to it (F-02).
+        const tenant = await inScope(pool, tenantScope(tenantId), (client) =>
           repo.findTenant(client, tenantId),
         );
         if (!tenant) throw new AtlasError('NOT_FOUND');

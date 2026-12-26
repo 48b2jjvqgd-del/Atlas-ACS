@@ -6,6 +6,7 @@
  *   migrate down    --owner <schema>  [--count <n>]   (default count 1)
  *   migrate status
  */
+import { recordApprovalMode, recordApprovalPolicy } from '../approval-mode.js';
 import { migrate, migrationStatus } from '../migrate.js';
 import { provisionDatabaseRoles } from '../roles.js';
 import {
@@ -59,6 +60,25 @@ try {
       console.log(
         `${schema}: ${ran.length === 0 ? 'nothing to do' : `${command} ${ran.map((m) => m.name).join(', ')}`}`,
       );
+    }
+    if (command === 'up') {
+      // ADR-039: single-person dead-letter replay only where ATLAS_ENV explicitly says non-production.
+      const change = await recordApprovalMode({
+        databaseUrl,
+        environment,
+        explicit: process.env.ATLAS_ENV !== undefined,
+      });
+      console.log(
+        `single-person dead-letter replay: ${change} (ATLAS_ENV=${process.env.ATLAS_ENV ?? 'unset'})`,
+      );
+      // ADR-039 slice B: how recently, and with which factor, an approver must have signed in.
+      const policy = await recordApprovalPolicy({
+        databaseUrl,
+        environment,
+        explicit: process.env.ATLAS_ENV !== undefined,
+        ownerFreshness: process.env.ATLAS_APPROVAL_FRESHNESS_SECONDS,
+      });
+      console.log(`dead-letter approval policy: ${policy}`);
     }
   } else if (command === 'provision-roles') {
     // Done above.

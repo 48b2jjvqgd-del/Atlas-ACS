@@ -21,7 +21,6 @@ import {
   mainQueueArguments,
   moveMessages,
   REPLAY_COUNT_HEADER,
-  replayDeadLetters,
   retireLegacyQueues,
   retryQueueArguments,
   rollBackToLegacy,
@@ -32,6 +31,7 @@ import {
   type SubscriptionTopology,
 } from '@atlas/service-kit';
 import { afterAll, describe, expect, it } from 'vitest';
+import { replayAsAdministrator } from './dead-letters.js';
 import { infrastructure } from './env.js';
 
 /**
@@ -587,7 +587,7 @@ describe('Queue topology version 2 and its migration (real broker)', () => {
 
     // Replay only the poison event while it still fails: it goes through its retries again and
     // back into the DLQ — still recoverable, id and correlation kept, history kept.
-    expect(await replayDeadLetters(connector, ref(name), { messageIds: [poison.id] })).toEqual({
+    expect(await replayAsAdministrator(connector, ref(name), { messageIds: [poison.id] })).toEqual({
       replayed: 1,
       skipped: 1,
     });
@@ -603,7 +603,7 @@ describe('Queue topology version 2 and its migration (real broker)', () => {
 
     // Fixed: replayed again, applied once; the history now has both earlier deaths.
     fixed = true;
-    await replayDeadLetters(connector, ref(name), { messageIds: [poison.id] });
+    await replayAsAdministrator(connector, ref(name), { messageIds: [poison.id] });
     await eventually(() => applied.has(1));
     expect((await browse()).has(poison.id)).toBe(false);
 
@@ -618,7 +618,7 @@ describe('Queue topology version 2 and its migration (real broker)', () => {
     });
     await replayChannel.waitForConfirms();
     await replayChannel.close();
-    await replayDeadLetters(connector, ref(name), { messageIds: [poison.id] });
+    await replayAsAdministrator(connector, ref(name), { messageIds: [poison.id] });
     await eventually(() => duplicates === 1);
     expect([...applied.values()].every((c) => c === 1)).toBe(true);
     // The invalid envelope was left in place (returned when the replay's channel closed).

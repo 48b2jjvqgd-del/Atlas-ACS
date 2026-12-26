@@ -414,6 +414,40 @@ importers:
         specifier: ^6.8.8
         version: 6.8.8
 
+  services/audit-platform-service:
+    dependencies:
+      '@atlas/audit-service':
+        specifier: workspace:*
+        version: link:../audit-service
+      '@atlas/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@atlas/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
+      '@atlas/schemas':
+        specifier: workspace:*
+        version: link:../../packages/schemas
+      '@atlas/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@atlas/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
+      jose:
+        specifier: ^6.2.13
+        version: 6.2.13
+
   services/audit-service:
     dependencies:
       '@atlas/contracts':
@@ -481,6 +515,40 @@ importers:
         specifier: workspace:*
         version: link:../../packages/service-kit
 
+  services/custody-service:
+    dependencies:
+      '@atlas/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@atlas/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
+      '@atlas/schemas':
+        specifier: workspace:*
+        version: link:../../packages/schemas
+      '@atlas/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@atlas/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      amqplib:
+        specifier: ^2.2.1
+        version: 2.2.1
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
+      jose:
+        specifier: ^6.2.13
+        version: 6.2.13
+
   services/fraud-engine:
     dependencies:
       '@atlas/contracts':
@@ -493,11 +561,79 @@ importers:
         specifier: workspace:*
         version: link:../../packages/service-kit
 
+  services/identity-platform-service:
+    dependencies:
+      '@atlas/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@atlas/identity-service':
+        specifier: workspace:*
+        version: link:../identity-service
+      '@atlas/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
+      '@atlas/schemas':
+        specifier: workspace:*
+        version: link:../../packages/schemas
+      '@atlas/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@atlas/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
+      jose:
+        specifier: ^6.2.13
+        version: 6.2.13
+
   services/identity-service:
     dependencies:
       '@atlas/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@atlas/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
+      '@atlas/schemas':
+        specifier: workspace:*
+        version: link:../../packages/schemas
+      '@atlas/service-kit':
+        specifier: workspace:*
+        version: link:../../packages/service-kit
+      '@atlas/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      fastify:
+        specifier: ^5.12.8
+        version: 5.12.8
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+    devDependencies:
+      '@types/pg':
+        specifier: ^8.23.1
+        version: 8.23.1
+      jose:
+        specifier: ^6.2.13
+        version: 6.2.13
+
+  services/issuer-platform-service:
+    dependencies:
+      '@atlas/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@atlas/issuer-service':
+        specifier: workspace:*
+        version: link:../issuer-service
       '@atlas/observability':
         specifier: workspace:*
         version: link:../../packages/observability
@@ -621,18 +757,30 @@ importers:
       '@atlas/api-gateway':
         specifier: workspace:*
         version: link:../../services/api-gateway
+      '@atlas/audit-platform-service':
+        specifier: workspace:*
+        version: link:../../services/audit-platform-service
       '@atlas/audit-service':
         specifier: workspace:*
         version: link:../../services/audit-service
       '@atlas/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@atlas/custody-service':
+        specifier: workspace:*
+        version: link:../../services/custody-service
       '@atlas/database':
         specifier: workspace:*
         version: link:../../database
+      '@atlas/identity-platform-service':
+        specifier: workspace:*
+        version: link:../../services/identity-platform-service
       '@atlas/identity-service':
         specifier: workspace:*
         version: link:../../services/identity-service
+      '@atlas/issuer-platform-service':
+        specifier: workspace:*
+        version: link:../../services/issuer-platform-service
       '@atlas/issuer-service':
         specifier: workspace:*
         version: link:../../services/issuer-service

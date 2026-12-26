@@ -1,0 +1,40 @@
+Weakening tests for ADR-039 slice A (dead-letter custody), commit 5961b37.
+Author's own run, 21 December 2026, isolated stack (Compose project atlas-f02-it), RabbitMQ
+4.4.1@sha256:e9c134e8b52728c318298028ece105cee663df795de370155869843fcdd04a1a, PostgreSQL 18.6.
+Each line: one control weakened in the working tree, the named test file run, the change reverted.
+DETECTED = the tests failed (wanted). Up to four failing test names are shown.
+
+DETECTED: no FORCE RLS on custody tables (1 failing)
+    × forces row-level security on the functions’ owner too 16ms
+DETECTED: owner check is a no-op (19 failing)
+    × keeps an event sent in another service’s name out of the audit trail 20394ms
+    × sets a failing event aside with its real sender, under the consumer’s own user 20115ms
+    × forces row-level security on the functions’ owner too 20045ms
+    × answers for an issuer only in that issuer’s own context 20073ms
+DETECTED: replay without audit-event check (1 failing)
+    × releases nothing without a truthful audit event for each dead letter 68ms
+DETECTED: unverified sender attributed (3 failing)
+    × keeps an event sent in another service’s name out of the audit trail 20184ms
+    × gives each to its owner, and to nobody when that is not certain 20467ms
+    × keeps a message on its queue until it is stored, through a failure and a restart 22645ms
+DETECTED: replay limit removed (1 failing)
+    × refuses a message after three replays 64ms
+DETECTED: consumer skips sender check (1 failing)
+    × keeps an event sent in another service’s name out of the audit trail 20323ms
+SURVIVED: relay trusts stated header (0 failing)
+DETECTED: ingest acks before storing (1 failing)
+    × keeps a message on its queue until it is stored, through a failure and a restart 22657ms
+DETECTED: gateway may read DLQ (1 failing)
+    × lets no service change topology, reach a queue directly, or read dead letters but custody 15ms
+DETECTED: custody table granted to ordinary login (1 failing)
+    × gives neither login any privilege on the custody tables 35ms
+
+
+Note on the one survivor: SetAside.send() always overwrites x-atlas-producer with the
+authenticated sender after copying the headers, so removing the earlier strip changes no
+behaviour (equivalent mutant). The overwrite itself is covered: 'keeps an event sent in another
+service's name out of the audit trail' sends a forged x-atlas-producer and expects it ignored.
+
+The script that made the run is dead-letter-mutations.py (run from the repository root with the
+isolated stack up). 'owner check is a no-op' fails 19 tests because the mutation also breaks the
+platform branch that ingest uses; it is detected, but more coarsely than the others.

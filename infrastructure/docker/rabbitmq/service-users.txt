@@ -1,0 +1,13 @@
+# Broker users of the services (ADR-039). One line per user: service;configure;write;read, the last
+# three as RabbitMQ permission patterns (^$ matches nothing). ensure-user.sh creates the user
+# atlas_<service> with the password in RABBITMQ_PASSWORD_<SERVICE>.
+#
+# Nobody may configure: topology comes from definitions.json. Only custody-service may read a
+# dead-letter queue. No service may write to the default exchange, which reaches every queue.
+api-gateway;^$;^atlas\.events$;^$
+issuer-platform-service;^$;^atlas\.events$;^$
+identity-platform-service;^$;^atlas\.events$;^$
+audit-platform-service;^$;^(atlas\.events|audit-service\.activity-recorded\.transfer)$;^audit-service\.activity-recorded\.v2$
+custody-service;^$;^(atlas\.events|audit-service\.activity-recorded\.replay)$;^audit-service\.activity-recorded\.v2\.dlq$
+acs-core;^$;^$;^$
+reporting-service;^$;^$;^$

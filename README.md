@@ -18,7 +18,7 @@ pnpm install
 pnpm setup:env          # creates .env with generated local-only credentials
 pnpm infra:up           # PostgreSQL, Valkey, RabbitMQ, Mailpit, Prometheus, Grafana
 pnpm db:migrate && pnpm db:seed
-pnpm dev:services       # all 13 services in watch mode (separate terminal)
+pnpm dev:services       # all 17 services in watch mode (separate terminal)
 pnpm dev:portal         # http://localhost:5173
 ```
 

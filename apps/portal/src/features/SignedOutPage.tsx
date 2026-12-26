@@ -14,6 +14,23 @@ const reasons: Record<string, string> = {
 export function SignedOutPage() {
   const [params] = useSearchParams();
   const reason = params.get('reason');
+  if (params.get('signOut') === 'incomplete') {
+    // The gateway could not confirm that the server-side session was deleted (VK-4).
+    return (
+      <Centered>
+        <h1 className="text-xl font-semibold text-ink">Sign-out not confirmed</h1>
+        <p className="mt-2 text-sm text-ink-muted" data-testid="signed-out-message">
+          ATLAS could not confirm that your session has ended, and it may still be active. ATLAS
+          keeps trying to end it. If this device is shared, close the browser.
+        </p>
+        <Link to="/">
+          <Button variant="primary" className="mt-6 w-full">
+            Return to ATLAS
+          </Button>
+        </Link>
+      </Centered>
+    );
+  }
   return (
     <Centered>
       <h1 className="text-xl font-semibold text-ink">

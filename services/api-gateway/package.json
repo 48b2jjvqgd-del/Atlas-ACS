@@ -20,6 +20,11 @@
       "@atlas/source": "./src/valkey-outbox.ts",
       "types": "./dist/valkey-outbox.d.ts",
       "default": "./dist/valkey-outbox.js"
+    },
+    "./upstream-service": {
+      "@atlas/source": "./src/upstream-service.ts",
+      "types": "./dist/upstream-service.d.ts",
+      "default": "./dist/upstream-service.js"
     }
   },
   "scripts": {

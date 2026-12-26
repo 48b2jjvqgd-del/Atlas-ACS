@@ -1,0 +1,4 @@
+DETECTED: database canonical form no longer escapes the backslash (1 failing)
+    × serialises any accepted reason as RFC 8785 does, and refuses control characters (AM-04 narrowing) 176ms
+DETECTED: contract no longer refuses control characters in a reason (1 failing)
+    × serialises any accepted reason as RFC 8785 does, and refuses control characters (AM-04 narrowing) 230ms

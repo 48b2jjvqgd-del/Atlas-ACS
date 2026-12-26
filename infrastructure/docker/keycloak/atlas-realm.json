@@ -448,6 +448,29 @@
       ]
     },
     {
+      "name": "aud-issuer-platform-service",
+      "description": "Service token audience: issuer-platform-service",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience-issuer-platform-service",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "atlas-issuer-platform-service",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
       "name": "atlas-api",
       "description": "Audience for portal user tokens forwarded to ATLAS services",
       "protocol": "openid-connect",
@@ -463,6 +486,75 @@
           "consentRequired": false,
           "config": {
             "included.custom.audience": "atlas-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-identity-platform-service",
+      "description": "Service token audience: identity-platform-service",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience-identity-platform-service",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "atlas-identity-platform-service",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-audit-platform-service",
+      "description": "Service token audience: audit-platform-service",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience-audit-platform-service",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "atlas-audit-platform-service",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "aud-custody-service",
+      "description": "Service token audience: custody-service",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience-custody-service",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "atlas-custody-service",
             "access.token.claim": "true",
             "id.token.claim": "false",
             "introspection.token.claim": "true"
@@ -520,7 +612,15 @@
         "client_credentials.use_refresh_token": "false"
       },
       "defaultClientScopes": ["basic"],
-      "optionalClientScopes": ["aud-identity-service", "aud-issuer-service", "aud-audit-service"]
+      "optionalClientScopes": [
+        "aud-identity-service",
+        "aud-identity-platform-service",
+        "aud-issuer-service",
+        "aud-issuer-platform-service",
+        "aud-audit-service",
+        "aud-audit-platform-service",
+        "aud-custody-service"
+      ]
     },
     {
       "clientId": "atlas-svc-identity-service",
@@ -539,7 +639,7 @@
         "client_credentials.use_refresh_token": "false"
       },
       "defaultClientScopes": ["basic"],
-      "optionalClientScopes": ["aud-issuer-service"]
+      "optionalClientScopes": ["aud-identity-platform-service", "aud-issuer-service"]
     },
     {
       "clientId": "atlas-svc-issuer-service",
@@ -558,7 +658,26 @@
         "client_credentials.use_refresh_token": "false"
       },
       "defaultClientScopes": ["basic"],
-      "optionalClientScopes": ["aud-identity-service"]
+      "optionalClientScopes": ["aud-identity-platform-service"]
+    },
+    {
+      "clientId": "atlas-svc-issuer-platform-service",
+      "name": "ATLAS service: issuer-platform-service",
+      "description": "Service identity for issuer-platform-service (OAuth 2.0 client credentials).",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${KEYCLOAK_CLIENT_SECRET_ISSUER_PLATFORM_SERVICE}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "attributes": {
+        "access.token.lifespan": "300",
+        "client_credentials.use_refresh_token": "false"
+      },
+      "defaultClientScopes": ["basic"],
+      "optionalClientScopes": ["aud-identity-platform-service"]
     },
     {
       "clientId": "atlas-svc-audit-service",
@@ -577,7 +696,64 @@
         "client_credentials.use_refresh_token": "false"
       },
       "defaultClientScopes": ["basic"],
-      "optionalClientScopes": ["aud-identity-service"]
+      "optionalClientScopes": ["aud-identity-platform-service"]
+    },
+    {
+      "clientId": "atlas-svc-identity-platform-service",
+      "name": "ATLAS service: identity-platform-service",
+      "description": "Service identity for identity-platform-service (OAuth 2.0 client credentials).",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${KEYCLOAK_CLIENT_SECRET_IDENTITY_PLATFORM_SERVICE}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "attributes": {
+        "access.token.lifespan": "300",
+        "client_credentials.use_refresh_token": "false"
+      },
+      "defaultClientScopes": ["basic"],
+      "optionalClientScopes": ["aud-issuer-service"]
+    },
+    {
+      "clientId": "atlas-svc-audit-platform-service",
+      "name": "ATLAS service: audit-platform-service",
+      "description": "Service identity for audit-platform-service (OAuth 2.0 client credentials).",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${KEYCLOAK_CLIENT_SECRET_AUDIT_PLATFORM_SERVICE}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "attributes": {
+        "access.token.lifespan": "300",
+        "client_credentials.use_refresh_token": "false"
+      },
+      "defaultClientScopes": ["basic"],
+      "optionalClientScopes": ["aud-identity-platform-service"]
+    },
+    {
+      "clientId": "atlas-svc-custody-service",
+      "name": "ATLAS service: custody-service",
+      "description": "Service identity for custody-service (OAuth 2.0 client credentials).",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${KEYCLOAK_CLIENT_SECRET_CUSTODY_SERVICE}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "attributes": {
+        "access.token.lifespan": "300",
+        "client_credentials.use_refresh_token": "false"
+      },
+      "defaultClientScopes": ["basic"],
+      "optionalClientScopes": ["aud-identity-platform-service"]
     }
   ],
   "users": [
@@ -849,10 +1025,7 @@
     {
       "username": "service-account-atlas-svc-identity-service",
       "enabled": true,
-      "serviceAccountClientId": "atlas-svc-identity-service",
-      "clientRoles": {
-        "realm-management": ["manage-users", "view-users", "view-events"]
-      }
+      "serviceAccountClientId": "atlas-svc-identity-service"
     },
     {
       "username": "service-account-atlas-svc-api-gateway",
@@ -865,9 +1038,32 @@
       "serviceAccountClientId": "atlas-svc-issuer-service"
     },
     {
+      "username": "service-account-atlas-svc-issuer-platform-service",
+      "enabled": true,
+      "serviceAccountClientId": "atlas-svc-issuer-platform-service"
+    },
+    {
       "username": "service-account-atlas-svc-audit-service",
       "enabled": true,
       "serviceAccountClientId": "atlas-svc-audit-service"
+    },
+    {
+      "username": "service-account-atlas-svc-identity-platform-service",
+      "enabled": true,
+      "serviceAccountClientId": "atlas-svc-identity-platform-service",
+      "clientRoles": {
+        "realm-management": ["manage-users", "view-users", "view-events"]
+      }
+    },
+    {
+      "username": "service-account-atlas-svc-audit-platform-service",
+      "enabled": true,
+      "serviceAccountClientId": "atlas-svc-audit-platform-service"
+    },
+    {
+      "username": "service-account-atlas-svc-custody-service",
+      "enabled": true,
+      "serviceAccountClientId": "atlas-svc-custody-service"
     }
   ],
   "defaultDefaultClientScopes": ["basic"],

@@ -1,0 +1,31 @@
+# Executed reproduction, 13 December 2026. Synthetic data, disposable Valkey 9.1.3
+# (valkey/valkey@sha256:bf09d58e…), RabbitMQ and IdP unreachable. Excerpt: relevant lines only,
+# unedited apart from omission. Source script: scratch vk1.mts / vk2.mts (superseded by
+# tests/integration/gateway-audit-defects.test.ts).
+# VK-2 crash (gw-a), relay as new hostname (gw-b), control relay as gw-a
+
+
+=== VK-2 ROLE=crash hostname()=gw-a
+[gw-a] after enqueue lists = {"atlas:api-gateway:outbox":["e3:5073a7d0","e2:d16b2408","e1:f6166a4c"]}
+
+=== VK-2 ROLE=relay hostname()=gw-b
+[gw-b] start lists = {"atlas:api-gateway:outbox":["new-gw-b:3cdcfea8","e3:5073a7d0","e2:d16b2408"],"atlas:api-gateway:outbox:processing:gw-a":["e1:f6166a4c"]}
+[gw-b] published ids = [ 'd16b2408', '5073a7d0', '3cdcfea8' ]
+[gw-b] outbox.pending() = 0  setAside() = 0
+[gw-b] end lists = {"atlas:api-gateway:outbox:processing:gw-a":["e1:f6166a4c"]}
+[gw-b] metrics atlas_outbox* = [
+  'atlas_outbox_relayed_total{outcome="published",service="api-gateway"} 3'
+  'atlas_http_request_duration_seconds',
+  'atlas_access_denied_total',
+  'atlas_messages_consumed_total',
+
+=== VK-2 ROLE=relay hostname()=gw-a
+[gw-a] start lists = {"atlas:api-gateway:outbox":["new-gw-a:904a0f5d"],"atlas:api-gateway:outbox:processing:gw-a":["e1:f6166a4c"]}
+[gw-a] published ids = [ 'f6166a4c', '904a0f5d' ]
+[gw-a] outbox.pending() = 0  setAside() = 0
+[gw-a] end lists = {}
+[gw-a] metrics atlas_outbox* = [
+  'atlas_outbox_relayed_total{outcome="published",service="api-gateway"} 2'
+  'atlas_http_request_duration_seconds',
+  'atlas_access_denied_total',
+  'atlas_messages_consumed_total',

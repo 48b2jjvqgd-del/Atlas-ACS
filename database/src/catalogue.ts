@@ -179,13 +179,7 @@ export async function synchroniseAuthorisationCatalogue(
           action: 'role.permissions.synchronised',
           resource: { type: 'role', id: change.key },
           outcome: 'success',
-          changes: [
-            {
-              field: 'permissions',
-              before: change.before.join(' ') || null,
-              after: change.after.join(' '),
-            },
-          ],
+          changes: permissionChanges(change.before, change.after),
           reason: 'System role definitions synchronised from the permission catalogue',
         },
       });
@@ -213,4 +207,38 @@ export async function synchroniseAuthorisationCatalogue(
       : `authorisation catalogue synchronised: +${result.permissionsAdded.length} ~${result.permissionsChanged.length} -${result.permissionsRemoved.length} permissions, ${result.rolesChanged.length} system roles`,
   );
   return result;
+}
+
+/**
+ * The difference between two permission sets as audit changes. A change value holds at most 500
+ * characters, and a full list (the super-admin role holds every platform permission) outgrows it, so
+ * the record names what was added and removed, split across as many entries as needed.
+ */
+export function permissionChanges(
+  before: readonly string[],
+  after: readonly string[],
+): { field: string; before: string | null; after: string | null }[] {
+  const added = after.filter((p) => !before.includes(p)).sort();
+  const removed = before.filter((p) => !after.includes(p)).sort();
+  const chunks = (list: string[]) => {
+    const out: string[] = [];
+    let current = '';
+    for (const item of list) {
+      const next = current ? `${current} ${item}` : item;
+      if (next.length > 500 && current) {
+        out.push(current);
+        current = item;
+      } else current = next;
+    }
+    if (current) out.push(current);
+    return out;
+  };
+  return [
+    ...chunks(added).map((value) => ({ field: 'permissions.added', before: null, after: value })),
+    ...chunks(removed).map((value) => ({
+      field: 'permissions.removed',
+      before: value,
+      after: null,
+    })),
+  ].slice(0, 50);
 }

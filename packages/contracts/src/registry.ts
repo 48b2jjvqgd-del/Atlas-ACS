@@ -12,6 +12,7 @@ import {
   listPermissionsResponseSchema,
   listPlatformUsersResponseSchema,
   listRolesResponseSchema,
+  invitationAcceptedResponseSchema,
   listTenantUsersResponseSchema,
   meResponseSchema,
 } from './http/v1/identity.js';
@@ -50,6 +51,7 @@ export const httpSchemas: Readonly<Record<string, z.ZodType>> = {
   'http.v1.list-roles-response': listRolesResponseSchema,
   'http.v1.list-permissions-response': listPermissionsResponseSchema,
   'http.v1.list-platform-users-response': listPlatformUsersResponseSchema,
+  'http.v1.invitation-accepted-response': invitationAcceptedResponseSchema,
   'http.v1.list-tenant-users-response': listTenantUsersResponseSchema,
   'http.v1.list-audit-records-response': listAuditRecordsResponseSchema,
   'http.v1.get-audit-record-response': getAuditRecordResponseSchema,

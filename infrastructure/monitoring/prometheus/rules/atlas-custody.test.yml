@@ -1,0 +1,59 @@
+# promtool test rules atlas-custody.test.yml
+rule_files:
+  - atlas-custody.rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'atlas_custody_refusals_total{service="custody-service",action="replay",reason="self-approval"}'
+        values: '0 0 1 1 1 1'
+      - series: 'atlas_custody_refusals_total{service="custody-service",action="replay",reason="wrong-state"}'
+        values: '0 5 10 15 20 25'
+      - series: 'atlas_custody_refusals_total{service="custody-service",action="discard",reason="stale-authentication"}'
+        values: '0 1 2 3 4 5'
+      - series: 'atlas_custody_discarded_total{service="custody-service"}'
+        values: '0 0 0 2 2 2'
+      - series: 'atlas_custody_replay_outcomes_total{service="custody-service",outcome="replayed"}'
+        values: '0 1 2 3 4 5'
+      - series: 'atlas_outbox_relayed_total{service="custody-service",outcome="published"}'
+        values: '0 10 20 30 40 50'
+      - series: 'atlas_outbox_relayed_total{service="identity-service",outcome="failed"}'
+        values: '0 0 0 1 1 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AtlasApprovalBypassAttempt
+        exp_alerts:
+          - exp_labels:
+              { action: replay, reason: self-approval, severity: critical, area: security }
+            exp_annotations:
+              summary: 'Dead-letter approval control refused an attempt to get around it'
+              runbook: 'The failed audit entry messaging.dead-letter.request-*-refused names the actor and request. Treat the account as suspect until explained.'
+      - eval_time: 5m
+        alertname: AtlasApproverAuthenticationRefused
+        exp_alerts:
+          - exp_labels: { reason: stale-authentication, severity: warning, area: security }
+            exp_annotations:
+              summary: 'Repeated approvals refused for authentication'
+              runbook: 'Check the refused audit entries; repeated second-factor refusals may be a stolen session.'
+      - eval_time: 4m
+        alertname: AtlasDeadLetterDiscarded
+        exp_alerts:
+          - exp_labels: { severity: info, area: security }
+            exp_annotations:
+              summary: 'Dead letters were discarded'
+              runbook: 'Each discard has an audit event naming the requester and approver.'
+      # Two discards are not a bulk discard; five normal replays are not unusual volume; ordinary
+      # state refusals are not bypass attempts.
+      - eval_time: 5m
+        alertname: AtlasDeadLetterBulkDiscard
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AtlasDeadLetterReplayVolume
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AtlasAuditRelayFailing
+        exp_alerts:
+          - exp_labels: { service: identity-service, severity: critical, area: security }
+            exp_annotations:
+              summary: 'Audit events are not being relayed'
+              runbook: 'The events stay in the outbox; check the broker and the set-aside rows before they accumulate.'

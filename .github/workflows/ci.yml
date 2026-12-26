@@ -26,12 +26,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (bootstraps pnpm 12.17.0; GHSA-jg5c-8mvg-5wph)
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # GHSA-jg5c-8mvg-5wph: the pnpm that installed is patched and the virtual store is per project.
+      - name: Check the package manager and its virtual store
+        run: node scripts/check-pnpm-install.mjs
       - run: pnpm format:check
       - run: pnpm lint
       - run: pnpm typecheck
@@ -55,7 +58,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (bootstraps pnpm 12.17.0; GHSA-jg5c-8mvg-5wph)
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
@@ -74,6 +77,88 @@ jobs:
         if: failure()
         run: docker compose logs --no-color
 
+  # VK-4 session revocation against the real Lua scripts. These tests inject faults (ACL changes,
+  # maxmemory, REPLICAOF, FLUSHDB), so they need their own throwaway Valkey: never the Compose one,
+  # never a shared one. No repository .env and no shared credentials are used.
+  # F-02 monitoring: the alert rules parse, the Prometheus configuration loads them, and each rule
+  # fires (and stays silent) as its promtool unit tests expect.
+  monitoring-rules:
+    name: Alert rules (promtool)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check configuration and rules, run rule unit tests
+        run: |
+          image="prom/prometheus:v3.16.0"
+          dir="$PWD/infrastructure/monitoring/prometheus"
+          docker run --rm --entrypoint promtool -v "$dir/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "$dir/rules:/etc/prometheus/rules:ro" "$image" check config --syntax-only /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool -v "$dir/rules:/r:ro" -w /r "$image" test rules atlas-isolation.test.yml atlas-custody.test.yml
+      - name: Check alert routing (receivers have no destination yet; owner decision B-2)
+        run: |
+          image="prom/alertmanager:v0.28.1"
+          amtool() { docker run --rm --entrypoint amtool -v "$PWD/infrastructure/monitoring/alertmanager:/a:ro" "$image" "$@"; }
+          amtool check-config /a/alertmanager.yml
+          test "$(amtool config routes test --config.file=/a/alertmanager.yml area=security severity=critical)" = security-on-call
+          test "$(amtool config routes test --config.file=/a/alertmanager.yml area=tenant-isolation severity=warning)" = security-on-call
+          test "$(amtool config routes test --config.file=/a/alertmanager.yml area=platform severity=warning)" = platform-on-call
+
+  session-revocation:
+    name: Session revocation (VK-4, dedicated disposable Valkey)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VALKEY_IMAGE: valkey/valkey@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
+      VALKEY_CONTAINER: atlas-vk4-ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (bootstraps pnpm 12.17.0; GHSA-jg5c-8mvg-5wph)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Start a dedicated, disposable Valkey (random password, loopback only, AOF on)
+        run: |
+          password="$(openssl rand -hex 16)"
+          echo "::add-mask::${password}"
+          docker run -d --name "$VALKEY_CONTAINER" -p 127.0.0.1:16399:6379 "$VALKEY_IMAGE" \
+            valkey-server --requirepass "$password" --appendonly yes
+          for _ in $(seq 1 100); do
+            if docker exec -e REDISCLI_AUTH="$password" "$VALKEY_CONTAINER" valkey-cli ping 2>/dev/null | grep -q PONG; then
+              echo "ATLAS_DEFECT_VALKEY_URL=redis://:${password}@127.0.0.1:16399/0" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 0.2
+          done
+          docker logs "$VALKEY_CONTAINER"
+          echo "::error::the disposable Valkey did not become ready"
+          exit 1
+      - name: VK-4 regression and VK-1/VK-2 characterisation tests (real Valkey, real Lua)
+        run: >-
+          pnpm exec vitest run --project integration
+          tests/integration/gateway-session-revocation.test.ts
+          tests/integration/gateway-audit-defects.test.ts
+          --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vk4.json"
+      - name: Fail if any of these tests was skipped (they skip silently without the Valkey URL)
+        run: |
+          jq '{passed: .numPassedTests, skipped: .numPendingTests, todo: .numTodoTests, failed: .numFailedTests}' "$RUNNER_TEMP/vk4.json"
+          jq -e '.numPassedTests > 0 and .numPendingTests == 0 and .numTodoTests == 0 and .numFailedTests == 0' "$RUNNER_TEMP/vk4.json" > /dev/null \
+            || { echo "::error::session-revocation tests were skipped or failed"; exit 1; }
+      - name: Valkey state on failure
+        if: failure()
+        run: |
+          docker logs --tail 200 "$VALKEY_CONTAINER" || true
+          docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}}' "$VALKEY_CONTAINER" || true
+      - name: Remove the disposable Valkey
+        if: always()
+        run: docker rm -f "$VALKEY_CONTAINER" || true
+
   e2e:
     name: Portal E2E (Playwright)
     runs-on: ubuntu-latest
@@ -82,7 +167,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (bootstraps pnpm 12.17.0; GHSA-jg5c-8mvg-5wph)
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
@@ -161,7 +246,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (bootstraps pnpm 12.17.0; GHSA-jg5c-8mvg-5wph)
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
@@ -205,7 +290,7 @@ jobs:
             echo "$image: no npm, npx or picomatch"
             checked=$((checked + 1))
           done
-          test "$checked" -eq 14 || { echo "::error::expected 14 service/migrator images, checked $checked"; exit 1; }
+          test "$checked" -eq 18 || { echo "::error::expected 18 service/migrator images, checked $checked"; exit 1; }
       - name: Start the full stack (Keycloak, Jaeger, migrations, services, portal)
         run: docker compose --profile services up -d --wait
       - name: Seed synthetic data
@@ -235,7 +320,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (bootstraps pnpm 12.17.0; GHSA-jg5c-8mvg-5wph)
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc

@@ -1,0 +1,23 @@
+DETECTED: approval-mode check removed (1 failing)
+    × refuses single-person replay where the deployment does not list it (ADR-039) 79ms
+DETECTED: lineage count removed (1 failing)
+    × counts every release that may have reached the broker toward the limit of three 87ms
+DETECTED: reason control-char check removed (DB) (1 failing)
+    × refuses a reason with control characters 44ms
+DETECTED: definer ownership not applied (1 failing)
+    × runs the custody functions as a NOLOGIN owner that can reach nothing outside ops 22ms
+DETECTED: definer granted a table outside ops (1 failing)
+    × runs the custody functions as a NOLOGIN owner that can reach nothing outside ops 74ms
+DETECTED: VK-4 overflow guard disabled (2 failing)
+    × capacity reached: a failed sign-out that cannot be queued is still refused by that instance, as is every older session 126ms
+    × capacity reached, then writes resume: queued id revoked everywhere; unqueued id refused only on that instance; new sessions work 1068ms
+DETECTED: VK-4 pending revocation not checked on load (2 failing)
+    × all writes refused: 503, never claimed, revoked on recovery for every instance 22ms
+    × Valkey demoted to a read-only replica (failover-like): 503, never claimed; revoked once writable 18ms
+DETECTED: cursor lock without SKIP LOCKED (1 failing)
+    × lets one replica at a time take it; the other skips its cycle 71ms
+DETECTED: cursor may move backwards (1 failing)
+    × never moves backwards 29ms
+DETECTED: one page only (pre-fix behaviour) (2 failing)
+    × reads every event after the cursor across pages, in order, during a burst 47ms
+    × says when a cycle could not read everything, instead of claiming completeness 11ms

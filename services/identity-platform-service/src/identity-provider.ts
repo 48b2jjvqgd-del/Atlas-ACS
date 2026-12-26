@@ -30,7 +30,11 @@ export interface IdentityProviderAdmin {
   /** Ends every session the user has at the provider. */
   endSessions(subject: string): Promise<void>;
   /** Failed sign-in events since `sinceMs` (epoch ms), oldest first. */
-  loginErrors(sinceMs: number): Promise<IdpLoginError[]>;
+  /**
+   * Failed sign-ins after `sinceMs`, oldest first. `complete` is false when more existed than one
+   * call may fetch (LOGIN_ERROR_MAX_PAGES pages); the caller must say so, never drop them silently.
+   */
+  loginErrors(sinceMs: number): Promise<{ events: IdpLoginError[]; complete: boolean }>;
 }
 
 export interface IdpLoginError {
@@ -39,6 +43,10 @@ export interface IdpLoginError {
   error: string;
   clientId: string | null;
 }
+
+/** Failed sign-ins read per provider call, and the most pages one ingestion cycle reads. */
+export const LOGIN_ERROR_PAGE = 200;
+export const LOGIN_ERROR_MAX_PAGES = 25;
 
 export function createKeycloakAdmin(options: {
   /** Back-channel issuer base, e.g. http://keycloak:8080/realms/atlas */
@@ -209,24 +217,48 @@ export function createKeycloakAdmin(options: {
       await admin(`/users/${encodeURIComponent(subject)}/logout`, { method: 'POST' });
     },
     async loginErrors(sinceMs) {
+      // The provider filters by day only, and returns at most `max` events per page. Page until the
+      // events after `sinceMs` are all read: a burst of failed sign-ins (a password-guessing attack)
+      // must not be cut to the newest page while the cursor moves past the rest.
       const date = new Date(sinceMs).toISOString().slice(0, 10);
-      const response = await admin(`/events?type=LOGIN_ERROR&dateFrom=${date}&max=200`);
-      if (!response.ok) return [];
-      const events = (await response.json()) as {
-        time: number;
-        userId?: string;
-        error?: string;
-        clientId?: string;
-      }[];
-      return events
-        .filter((event) => event.time > sinceMs)
-        .map((event) => ({
-          time: event.time,
-          userId: event.userId ?? null,
-          error: (event.error ?? 'unknown').slice(0, 64),
-          clientId: event.clientId ?? null,
-        }))
-        .sort((a, b) => a.time - b.time);
+      const collected = new Map<string, IdpLoginError>();
+      let complete = false;
+      for (let page = 0; page < LOGIN_ERROR_MAX_PAGES; page += 1) {
+        const response = await admin(
+          `/events?type=LOGIN_ERROR&dateFrom=${date}&first=${page * LOGIN_ERROR_PAGE}&max=${LOGIN_ERROR_PAGE}`,
+        );
+        if (!response.ok) {
+          throw new AtlasError('DEPENDENCY_UNAVAILABLE', {
+            detail: `Identity provider events unavailable (${response.status})`,
+          });
+        }
+        const batch = (await response.json()) as {
+          id?: string;
+          time: number;
+          userId?: string;
+          error?: string;
+          clientId?: string;
+        }[];
+        for (const event of batch) {
+          if (event.time <= sinceMs) continue;
+          const key =
+            event.id ??
+            `${event.time}:${event.userId ?? ''}:${event.error ?? ''}:${event.clientId ?? ''}`;
+          collected.set(key, {
+            time: event.time,
+            userId: event.userId ?? null,
+            error: (event.error ?? 'unknown').slice(0, 64),
+            clientId: event.clientId ?? null,
+          });
+        }
+        const newestFirst = batch.length > 1 && batch[0]!.time >= batch.at(-1)!.time;
+        const reachedCursor = newestFirst && batch.at(-1)!.time <= sinceMs;
+        if (batch.length < LOGIN_ERROR_PAGE || reachedCursor) {
+          complete = true;
+          break;
+        }
+      }
+      return { events: [...collected.values()].sort((a, b) => a.time - b.time), complete };
     },
   };
 }
